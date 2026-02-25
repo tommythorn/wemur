@@ -1,4 +1,4 @@
-/* Linker script for the RV32IM emulator.
+/* Linker script for the RV32IMC emulator.
  *
  * RAM  0x2000_0000 – 0x203F_FFFF  (4 MiB)
  *   code + rodata + data start at 0x2000_0000  (PC on reset)

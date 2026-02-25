@@ -5,7 +5,7 @@ int main(int c, char **v) {
     puts("Welcome to ");
     cursor_fg = 63 | (31 << 12);
     cursor_bg = 0;
-    puts("RV32IM on WASM");
+    puts("RV32IMC on WASM");
     puts(" demo\n"
 	 "\n"
 	 "This is a from-scratch design that is design study for Simmerv\n"

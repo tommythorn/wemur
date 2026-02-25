@@ -32,7 +32,7 @@ int main(int c, char **v) {
     cursor_fg = 0;
     cursor_bg = 31 * 4096 + 63;
     puts("Welcome to ");
-    puts("RV32IM on WASM");
+    puts("RV32IMC on WASM");
 
     puts(" demo\n"
 	 "\n"

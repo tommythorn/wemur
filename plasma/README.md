@@ -1,4 +1,4 @@
-# Neon Plasma — bare-metal RV32IM demo
+# Neon Plasma — bare-metal RV32IMC demo
 
 Full-screen animated plasma in YUV 4:2:0 5.6.6 format.
 Move the targeting reticle with **WASD** or **arrow keys**.
@@ -49,7 +49,7 @@ If you see nothing, the binary layout is wrong — check the objdump output abov
 ## Notes
 
 * The target is `riscv32imac-unknown-none-elf` with `-C target-feature=-c`
-  so the compiler emits only plain RV32IM instructions — the emulator does
+  so the compiler emits only plain RV32IMC instructions — the emulator does
   not implement the compressed (C) extension.
 * There is no `.bss` clearing in `_start` because the demo has no
   zero-initialised globals.  If you add any, clear `_bss_start.._bss_end`

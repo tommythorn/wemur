@@ -275,7 +275,18 @@ impl RiscVCpu {
     }
 
     fn step(&mut self, uart: &mut Uart, video: &mut VideoRegs) {
-        let inst = self.rw(self.pc, uart, video);
+        let word = self.rw(self.pc, uart, video);
+        let pc = self.pc;
+
+        // Low 2 bits == 11 → 32-bit instruction.  Anything else → RV32C (16-bit).
+        if word & 3 != 3 {
+            self.pc = pc.wrapping_add(2);
+            self.exec_c(word as u16, pc, uart, video);
+            self.regs[0] = 0;
+            return;
+        }
+
+        let inst = word;
         let opcode = inst & 0x7F;
         let rd = ((inst >> 7) & 0x1F) as usize;
         let f3 = (inst >> 12) & 0x7;
@@ -283,7 +294,6 @@ impl RiscVCpu {
         let rs2 = ((inst >> 20) & 0x1F) as usize;
         let f7 = inst >> 25;
         let imm_i = ((inst as i32) >> 20) as u32;
-        let pc = self.pc;
         self.pc = pc.wrapping_add(4);
 
         macro_rules! r {
@@ -377,20 +387,8 @@ impl RiscVCpu {
                 let v = match f3 {
                     0 => r!(rs1).wrapping_add(imm_i),
                     1 => r!(rs1) << sh,
-                    2 => {
-                        if (r!(rs1) as i32) < imm_i as i32 {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    3 => {
-                        if r!(rs1) < imm_i {
-                            1
-                        } else {
-                            0
-                        }
-                    }
+                    2 => ((r!(rs1) as i32) < imm_i as i32) as u32,
+                    3 => (r!(rs1) < imm_i) as u32,
                     4 => r!(rs1) ^ imm_i,
                     5 => {
                         if f7 == 0x20 {
@@ -410,20 +408,8 @@ impl RiscVCpu {
                     (0, 0x00) => r!(rs1).wrapping_add(r!(rs2)),
                     (0, 0x20) => r!(rs1).wrapping_sub(r!(rs2)),
                     (1, 0x00) => r!(rs1) << (r!(rs2) & 0x1F),
-                    (2, 0x00) => {
-                        if (r!(rs1) as i32) < (r!(rs2) as i32) {
-                            1
-                        } else {
-                            0
-                        }
-                    }
-                    (3, 0x00) => {
-                        if r!(rs1) < r!(rs2) {
-                            1
-                        } else {
-                            0
-                        }
-                    }
+                    (2, 0x00) => ((r!(rs1) as i32) < (r!(rs2) as i32)) as u32,
+                    (3, 0x00) => (r!(rs1) < r!(rs2)) as u32,
                     (4, 0x00) => r!(rs1) ^ r!(rs2),
                     (5, 0x00) => r!(rs1) >> (r!(rs2) & 0x1F),
                     (5, 0x20) => ((r!(rs1) as i32) >> (r!(rs2) & 0x1F)) as u32,
@@ -477,11 +463,235 @@ impl RiscVCpu {
         }
         self.regs[0] = 0;
     }
+
+    // ── RV32C decoder ─────────────────────────────────────────────────────────
+    // Every compressed instruction decodes to exactly the same semantics as
+    // a standard 32-bit instruction — no new operations, just a denser encoding.
+    // `pc` is the address of the compressed instruction (before the +2 advance).
+    fn exec_c(&mut self, ci: u16, pc: u32, uart: &mut Uart, video: &mut VideoRegs) {
+        // Helpers
+        let quad = ci & 3;
+        let f3 = (ci >> 13) as u32 & 7;
+        // "Compressed register" 3-bit field → x8..x15
+        let cr1 = |ci: u16| ((ci >> 7) & 7) as usize + 8; // rs1' / rd'
+        let cr2 = |ci: u16| ((ci >> 2) & 7) as usize + 8; // rs2'
+
+        macro_rules! r {
+            ($x:expr) => {
+                self.regs[$x]
+            };
+        }
+        macro_rules! wr {
+            ($x:expr, $v:expr) => {
+                if $x != 0 {
+                    self.regs[$x] = $v;
+                }
+            };
+        }
+
+        match (quad, f3) {
+            // ── Quadrant 0 ───────────────────────────────────────────────────
+            // C.ADDI4SPN  rd' = sp + nzuimm
+            (0, 0) => {
+                let imm = (((ci as u32 >> 11) & 3) << 4)   // ci[12:11] → imm[5:4]
+                        | (((ci as u32 >>  7) & 15) << 6)   // ci[10:7]  → imm[9:6]
+                        | (((ci as u32 >>  6) &  1) << 2)   // ci[6]     → imm[2]
+                        | (((ci as u32 >>  5) &  1) << 3); // ci[5]     → imm[3]
+                wr!(cr2(ci), r!(2).wrapping_add(imm));
+            }
+            // C.LW  rd' = mem[rs1' + uimm]
+            (0, 2) => {
+                let imm = (((ci as u32 >>  10) & 7) << 3)  // imm[5:3]
+                        | (((ci as u32 >>   6) & 1) << 2)  // imm[2]
+                        | (((ci as u32 >>   5) & 1) << 6); // imm[6]
+                let addr = r!(cr1(ci)).wrapping_add(imm);
+                wr!(cr2(ci), self.rw(addr, uart, video));
+            }
+            // C.SW  mem[rs1' + uimm] = rs2'
+            (0, 6) => {
+                let imm = (((ci as u32 >> 10) & 7) << 3)
+                    | (((ci as u32 >> 6) & 1) << 2)
+                    | (((ci as u32 >> 5) & 1) << 6);
+                let addr = r!(cr1(ci)).wrapping_add(imm);
+                self.ww(addr, r!(cr2(ci)), uart, video);
+            }
+
+            // ── Quadrant 1 ───────────────────────────────────────────────────
+            // C.ADDI / C.NOP
+            (1, 0) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                let imm = sign_ext((((ci >> 12) & 1) << 5 | ((ci >> 2) & 0x1F)) as u32, 6);
+                wr!(rd, r!(rd).wrapping_add(imm));
+            }
+            // C.JAL (RV32-only): x1 = pc+2; pc += imm
+            (1, 1) => {
+                let imm = c_j_imm(ci);
+                wr!(1, self.pc); // self.pc already = pc+2
+                self.pc = pc.wrapping_add(imm);
+            }
+            // C.LI  rd = sign_ext(imm, 6)
+            (1, 2) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                let imm = sign_ext((((ci >> 12) & 1) << 5 | ((ci >> 2) & 0x1F)) as u32, 6);
+                wr!(rd, imm);
+            }
+            // C.LUI / C.ADDI16SP
+            (1, 3) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                if rd == 2 {
+                    // C.ADDI16SP
+                    let imm = sign_ext(
+                        (((ci as u32 >> 12) & 1) << 9)
+                            | (((ci as u32 >> 6) & 1) << 4)
+                            | (((ci as u32 >> 5) & 1) << 6)
+                            | (((ci as u32 >> 3) & 3) << 7)
+                            | (((ci as u32 >> 2) & 1) << 5),
+                        10,
+                    );
+                    wr!(2, r!(2).wrapping_add(imm));
+                } else {
+                    // C.LUI
+                    let imm = sign_ext(
+                        (((ci as u32 >> 12) & 1) << 17) | (((ci as u32 >> 2) & 0x1F) << 12),
+                        18,
+                    );
+                    wr!(rd, imm);
+                }
+            }
+            // C.SRLI / C.SRAI / C.ANDI / C.SUB / C.XOR / C.OR / C.AND
+            (1, 4) => {
+                let rsd = cr1(ci);
+                let op = (ci >> 10) & 3;
+                match op {
+                    0 => {
+                        // C.SRLI
+                        let sh = ((((ci >> 12) & 1) << 5) | ((ci >> 2) & 0x1F)) as u32;
+                        wr!(rsd, r!(rsd) >> sh);
+                    }
+                    1 => {
+                        // C.SRAI
+                        let sh = ((((ci >> 12) & 1) << 5) | ((ci >> 2) & 0x1F)) as u32;
+                        wr!(rsd, ((r!(rsd) as i32) >> sh) as u32);
+                    }
+                    2 => {
+                        // C.ANDI
+                        let imm = sign_ext((((ci >> 12) & 1) << 5 | ((ci >> 2) & 0x1F)) as u32, 6);
+                        wr!(rsd, r!(rsd) & imm);
+                    }
+                    3 => {
+                        let rsd2 = cr2(ci);
+                        match (ci >> 5) & 3 {
+                            0 => wr!(rsd, r!(rsd).wrapping_sub(r!(rsd2))), // C.SUB
+                            1 => wr!(rsd, r!(rsd) ^ r!(rsd2)),             // C.XOR
+                            2 => wr!(rsd, r!(rsd) | r!(rsd2)),             // C.OR
+                            _ => wr!(rsd, r!(rsd) & r!(rsd2)),             // C.AND
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // C.J  pc += imm
+            (1, 5) => {
+                self.pc = pc.wrapping_add(c_j_imm(ci));
+            }
+            // C.BEQZ
+            (1, 6) => {
+                if r!(cr1(ci)) == 0 {
+                    self.pc = pc.wrapping_add(c_b_imm(ci));
+                }
+            }
+            // C.BNEZ
+            (1, 7) => {
+                if r!(cr1(ci)) != 0 {
+                    self.pc = pc.wrapping_add(c_b_imm(ci));
+                }
+            }
+
+            // ── Quadrant 2 ───────────────────────────────────────────────────
+            // C.SLLI
+            (2, 0) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                let sh = ((((ci >> 12) & 1) << 5) | ((ci >> 2) & 0x1F)) as u32;
+                wr!(rd, r!(rd) << sh);
+            }
+            // C.LWSP  rd = mem[sp + uimm]
+            (2, 2) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                let imm = (((ci >> 12) & 1) << 5) as u32
+                    | (((ci >> 4) & 7) << 2) as u32
+                    | (((ci >> 2) & 3) << 6) as u32;
+                wr!(rd, self.rw(r!(2).wrapping_add(imm), uart, video));
+            }
+            // C.JR / C.MV / C.EBREAK / C.JALR / C.ADD
+            (2, 4) => {
+                let rd = ((ci >> 7) & 0x1F) as usize;
+                let rs2 = ((ci >> 2) & 0x1F) as usize;
+                if (ci >> 12) & 1 == 0 {
+                    if rs2 == 0 {
+                        // C.JR: pc = rs1  (rd field holds rs1)
+                        self.pc = r!(rd) & !1;
+                    } else {
+                        // C.MV: rd = rs2
+                        wr!(rd, r!(rs2));
+                    }
+                } else {
+                    if rd == 0 && rs2 == 0 {
+                        // C.EBREAK — treat as nop
+                    } else if rs2 == 0 {
+                        // C.JALR: t = rs1; x1 = pc; pc = t
+                        let t = r!(rd);
+                        wr!(1, self.pc); // self.pc already = pc+2
+                        self.pc = t & !1;
+                    } else {
+                        // C.ADD: rd = rd + rs2
+                        wr!(rd, r!(rd).wrapping_add(r!(rs2)));
+                    }
+                }
+            }
+            // C.SWSP  mem[sp + uimm] = rs2
+            (2, 6) => {
+                let rs2 = ((ci >> 2) & 0x1F) as usize;
+                let imm = (((ci >> 9) & 0xF) << 2) as u32 | (((ci >> 7) & 3) << 6) as u32;
+                self.ww(r!(2).wrapping_add(imm), r!(rs2), uart, video);
+            }
+
+            _ => {} // unimplemented or RVC float — treat as nop
+        }
+    }
 }
 
 fn sign_ext(v: u32, bits: u32) -> u32 {
     let shift = 32 - bits;
     (((v << shift) as i32) >> shift) as u32
+}
+
+/// RV32C J-type immediate (11-bit signed, scrambled across ci[12:2]).
+fn c_j_imm(ci: u16) -> u32 {
+    let ci = ci as u32;
+    sign_ext(
+        ((ci >> 12) & 1) << 11   // ci[12] → imm[11]
+        | ((ci >> 11) & 1) << 4  // ci[11] → imm[4]
+        | ((ci >>  9) & 3) << 8  // ci[10:9] → imm[9:8]
+        | ((ci >>  8) & 1) << 10 // ci[8]  → imm[10]
+        | ((ci >>  7) & 1) << 6  // ci[7]  → imm[6]
+        | ((ci >>  6) & 1) << 7  // ci[6]  → imm[7]
+        | ((ci >>  3) & 7) << 1  // ci[5:3] → imm[3:1]
+        | ((ci >>  2) & 1) << 5, // ci[2]  → imm[5]
+        12,
+    )
+}
+
+/// RV32C branch immediate (8-bit signed, scrambled across ci[12:2]).
+fn c_b_imm(ci: u16) -> u32 {
+    let ci = ci as u32;
+    sign_ext(
+        ((ci >> 12) & 1) << 8   // ci[12] → imm[8]
+        | ((ci >> 10) & 3) << 3 // ci[11:10] → imm[4:3]
+        | ((ci >>  5) & 3) << 6 // ci[6:5]   → imm[7:6]
+        | ((ci >>  3) & 3) << 1 // ci[4:3]   → imm[2:1]
+        | ((ci >>  2) & 1) << 5, // ci[2]     → imm[5]
+        9,
+    )
 }
 
 // ── State file format ─────────────────────────────────────────────────────────

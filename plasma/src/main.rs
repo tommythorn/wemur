@@ -1,4 +1,4 @@
-//! Neon Plasma — bare-metal RV32IM demo
+//! Neon Plasma — bare-metal RV32IMC demo
 //!
 //! YUV 4:2:0 5.6.6 framebuffer at 640×480.
 //! Move the crosshair with WASD or arrow keys.
