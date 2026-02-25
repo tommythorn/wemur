@@ -327,21 +327,26 @@ static void vid_plot(int x, int y, int y5u6v6) {
     // things, that we do not need to check for wrap-around.
 
     int w = VIDREG[vid_width];
+    {
     int offset = (x & ~1) + (y & ~1) * w + scroll_top;
     if (FB_SIZE <= offset) offset -= FB_SIZE;
     u8 *fb = (u8*) &FB[offset];
-    
+
     // Force color, preserve intensity
     int u = (y5u6v6 >> 6) & 63;
     int v = (y5u6v6 >> 0) & 63;
-    /*
+
     fb[0] = (fb[0] & 31) | (u >> 3 << 5);
     fb[1] = (fb[1] & 31) | (u << 5);
     fb[w] = (fb[w] & 31) | (v >> 3 << 5);
     fb[w+1] = (fb[w+1] & 31) | (v << 5);
-    */
-    u8 *p = &fb[(x &  1) + (y & 1) * w];
-    *p= (*p & (7 << 5)) | ((y5u6v6 >> 12) & 31);
+    }
+
+    int offset = x + y * w + scroll_top;
+    if (FB_SIZE <= offset) offset -= FB_SIZE;
+    u8 *fb = (u8*) &FB[offset];
+    *fb = (*fb & 0xE0) | ((y5u6v6 >> 12) & 31);
+    *fb=255;
 }
 
 static void vid_render_char(int x, int y, char c) {

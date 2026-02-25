@@ -186,7 +186,7 @@ struct RiscVCpu {
 
 impl RiscVCpu {
     pub fn load_demo(&mut self) {
-	let demo = include_bytes!("../car.bin");
+	let demo = include_bytes!("../plasma/plasma-demo.bin");
 	self.ram[0..demo.len()].copy_from_slice(demo);
 	self.pc = 0x2000_0000;
 	self.regs[2] = 0x2020_0000; // Initial SP
