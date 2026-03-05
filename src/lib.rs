@@ -29,7 +29,6 @@ use web_sys::{
     ProgressEvent, Url,
 };
 
-mod demo;
 
 const OPFS_FILENAME: &str = "state.riscv";
 
@@ -187,14 +186,10 @@ struct RiscVCpu {
 
 impl RiscVCpu {
     pub fn load_demo(&mut self) {
-        for (a, &w) in demo::DEMO.iter().enumerate() {
-            self.ram[a * 4] = w as u8;
-            self.ram[a * 4 + 1] = (w >> 8) as u8;
-            self.ram[a * 4 + 2] = (w >> 16) as u8;
-            self.ram[a * 4 + 3] = (w >> 24) as u8;
-        }
-        self.pc = 0x2000_0000;
-        self.regs[2] = 0x2020_0000; // Initial SP
+	let demo = include_bytes!("../car.bin");
+	self.ram[0..demo.len()].copy_from_slice(demo);
+	self.pc = 0x2000_0000;
+	self.regs[2] = 0x2020_0000; // Initial SP
     }
 
     fn new() -> Self {
