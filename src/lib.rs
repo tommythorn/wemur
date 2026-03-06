@@ -12,23 +12,22 @@
 //   "Window", "Performance", "Event", "EventTarget",
 //   "KeyboardEvent", "MouseEvent", "console",
 //   "HtmlButtonElement", "HtmlAnchorElement",
+//   "HtmlElement",
 //   "Blob", "BlobPropertyBag", "Url",
-//   "File", "FileList", "FileReader", "ProgressEvent",
+//   "File", "FileList", "FileReader",
 // ]
 
 use js_sys::{self, Reflect};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise, spawn_local};
 use web_sys::{
     Blob, BlobPropertyBag, CanvasRenderingContext2d, Document, FileReader, HtmlAnchorElement,
-    HtmlButtonElement, HtmlCanvasElement, HtmlInputElement, ImageData, KeyboardEvent,
-    ProgressEvent, Url,
+    HtmlButtonElement, HtmlCanvasElement, HtmlInputElement, ImageData, KeyboardEvent, Url,
 };
-
 
 const OPFS_FILENAME: &str = "state.riscv";
 
@@ -186,10 +185,10 @@ struct RiscVCpu {
 
 impl RiscVCpu {
     pub fn load_demo(&mut self) {
-	let demo = include_bytes!("../plasma/plasma-demo.bin");
-	self.ram[0..demo.len()].copy_from_slice(demo);
-	self.pc = 0x2000_0000;
-	self.regs[2] = 0x2020_0000; // Initial SP
+        let demo = include_bytes!("../plasma/plasma-demo.bin");
+        self.ram[0..demo.len()].copy_from_slice(demo);
+        self.pc = 0x2000_0000;
+        self.regs[2] = 0x2020_0000; // Initial SP
     }
 
     fn new() -> Self {
@@ -595,16 +594,12 @@ impl RiscVCpu {
                 self.pc = pc.wrapping_add(c_j_imm(ci));
             }
             // C.BEQZ
-            (1, 6) => {
-                if r!(cr1(ci)) == 0 {
-                    self.pc = pc.wrapping_add(c_b_imm(ci));
-                }
+            (1, 6) if r!(cr1(ci)) == 0 => {
+                self.pc = pc.wrapping_add(c_b_imm(ci));
             }
             // C.BNEZ
-            (1, 7) => {
-                if r!(cr1(ci)) != 0 {
-                    self.pc = pc.wrapping_add(c_b_imm(ci));
-                }
+            (1, 7) if r!(cr1(ci)) != 0 => {
+                self.pc = pc.wrapping_add(c_b_imm(ci));
             }
 
             // ── Quadrant 2 ───────────────────────────────────────────────────
@@ -812,13 +807,15 @@ struct App {
     cpu: RiscVCpu,
     uart: Uart,
     video: VideoRegs,
-    keys_pressed: HashSet<String>,
     last_save: f64,
     last_log: f64,
     // Adaptive cycle budget
     perf_label: web_sys::HtmlElement,
     cycles_per_frame: u64,
     frame_start: f64,
+    // iOS soft toolbar modifier state
+    ios_ctrl: bool,
+    ios_alt: bool,
 }
 
 impl App {
@@ -841,12 +838,13 @@ impl App {
             cpu,
             uart: Uart::new(),
             video,
-            keys_pressed: HashSet::new(),
             last_save: 0.0,
             last_log: 0.0,
             perf_label,
             cycles_per_frame: 100_000, // conservative starting budget; adapts quickly
             frame_start: 0.0,
+            ios_ctrl: false,
+            ios_alt: false,
         }
     }
 
@@ -1017,8 +1015,7 @@ impl App {
         // ANSI/xterm escape sequences.
         // Modifier parameter: 1=plain, 2=shift, 3=alt, 4=shift+alt,
         //                     5=ctrl, 6=shift+ctrl, 7=alt+ctrl, 8=shift+alt+ctrl
-        let mods: u8 = 1
-            + if false  { 1 } else { 0 }  // shift — handled by input event for printables
+        let mods: u8 = 1  // shift — handled by input event for printables
             + if alt    { 2 } else { 0 }
             + if ctrl   { 4 } else { 0 };
 
@@ -1305,6 +1302,162 @@ impl App {
         let _ =
             future_to_promise(async move { opfs_write(&data).await.map(|_| JsValue::UNDEFINED) });
     }
+
+    // ── iOS soft-key toolbar ─────────────────────────────────────────────────
+    //
+    // A strip of buttons rendered below the canvas, visible only on touch
+    // devices (via an injected CSS media query).  Ctrl and Alt are *sticky*:
+    // one tap arms the modifier, the next character typed through the hidden
+    // <input> is sent with that modifier applied, then the flag is cleared.
+    // Tapping an armed modifier a second time cancels it.
+    // Esc, Tab, / and - send their bytes immediately on every tap.
+
+    fn inject_ios_toolbar_css(document: &Document) {
+        let style = document
+            .create_element("style")
+            .unwrap()
+            .dyn_into::<web_sys::HtmlElement>()
+            .unwrap();
+        style.set_inner_text(
+            "#ios-toolbar { display: none; }\
+             @media (hover: none) and (pointer: coarse) {\
+                 #ios-toolbar { display: flex !important; }\
+             }",
+        );
+        document.head().unwrap().append_child(&style).unwrap();
+    }
+
+    fn setup_ios_toolbar(app_rc: &Rc<RefCell<App>>, document: &Document) {
+        Self::inject_ios_toolbar_css(document);
+
+        let toolbar = document
+            .create_element("div")
+            .unwrap()
+            .dyn_into::<web_sys::HtmlElement>()
+            .unwrap();
+        toolbar.set_id("ios-toolbar");
+        {
+            let s = toolbar.style();
+            s.set_property("flex-wrap", "wrap").unwrap();
+            s.set_property("gap", "6px").unwrap();
+            s.set_property("padding", "6px 4px").unwrap();
+            s.set_property("background", "#1e1e2e").unwrap();
+            s.set_property("width", "100%").unwrap();
+            s.set_property("box-sizing", "border-box").unwrap();
+        }
+
+        // Helper: create one styled button and attach a click closure.
+        let make_btn = |label: &str,
+                        id: &str,
+                        document: &Document,
+                        on_click: Box<dyn FnMut()>|
+         -> web_sys::HtmlElement {
+            let btn = document
+                .create_element("button")
+                .unwrap()
+                .dyn_into::<web_sys::HtmlElement>()
+                .unwrap();
+            btn.set_inner_text(label);
+            btn.set_id(id);
+            let s = btn.style();
+            s.set_property("font-family", "monospace").unwrap();
+            s.set_property("font-size", "15px").unwrap();
+            s.set_property("padding", "6px 14px").unwrap();
+            s.set_property("border", "1px solid #555").unwrap();
+            s.set_property("border-radius", "8px").unwrap();
+            s.set_property("background", "#313244").unwrap();
+            s.set_property("color", "#cdd6f4").unwrap();
+            s.set_property("cursor", "pointer").unwrap();
+            s.set_property("user-select", "none").unwrap();
+            s.set_property("-webkit-user-select", "none").unwrap();
+            s.set_property("touch-action", "manipulation").unwrap();
+            s.set_property("min-width", "52px").unwrap();
+            let closure = Closure::wrap(on_click);
+            btn.add_event_listener_with_callback("click", closure.as_ref().unchecked_ref())
+                .unwrap();
+            closure.forget();
+            btn
+        };
+
+        // ── Sticky modifier buttons ──────────────────────────────────────────
+
+        // Ctrl
+        {
+            let app = Rc::clone(app_rc);
+            let doc2 = document.clone();
+            let cb: Box<dyn FnMut()> = Box::new(move || {
+                let mut a = app.borrow_mut();
+                a.ios_ctrl = !a.ios_ctrl;
+                a.ios_alt = false; // mutually exclusive
+                let (c, al) = (a.ios_ctrl, a.ios_alt);
+                drop(a);
+                App::update_modifier_buttons(&doc2, c, al);
+            });
+            toolbar
+                .append_child(&make_btn("Ctrl", "ios-btn-ctrl", document, cb))
+                .unwrap();
+        }
+
+        // Alt
+        {
+            let app = Rc::clone(app_rc);
+            let doc2 = document.clone();
+            let cb: Box<dyn FnMut()> = Box::new(move || {
+                let mut a = app.borrow_mut();
+                a.ios_alt = !a.ios_alt;
+                a.ios_ctrl = false;
+                let (c, al) = (a.ios_ctrl, a.ios_alt);
+                drop(a);
+                App::update_modifier_buttons(&doc2, c, al);
+            });
+            toolbar
+                .append_child(&make_btn("Alt", "ios-btn-alt", document, cb))
+                .unwrap();
+        }
+
+        // ── Direct-send keys ────────────────────────────────────────────────
+
+        for &(label, id, bytes) in &[
+            ("Esc", "ios-btn-esc", "\x1b"),
+            ("Tab", "ios-btn-tab", "\t"),
+            ("/", "ios-btn-slash", "/"),
+            ("-", "ios-btn-minus", "-"),
+        ] {
+            let app = Rc::clone(app_rc);
+            let bytes_owned = bytes.to_string();
+            let cb: Box<dyn FnMut()> = Box::new(move || {
+                app.borrow_mut().push_bytes(&bytes_owned);
+            });
+            toolbar
+                .append_child(&make_btn(label, id, document, cb))
+                .unwrap();
+        }
+
+        // Insert the toolbar immediately after the canvas element.
+        let canvas = document.get_element_by_id("pixel-canvas").unwrap();
+        canvas
+            .parent_element()
+            .unwrap()
+            .insert_before(&toolbar, canvas.next_sibling().as_ref())
+            .unwrap();
+    }
+
+    /// Reflect armed/unarmed state visually on the two modifier buttons.
+    fn update_modifier_buttons(document: &Document, ctrl: bool, alt: bool) {
+        for (id, armed) in &[("ios-btn-ctrl", ctrl), ("ios-btn-alt", alt)] {
+            if let Some(el) = document.get_element_by_id(id) {
+                let el = el.dyn_into::<web_sys::HtmlElement>().unwrap();
+                let s = el.style();
+                if *armed {
+                    s.set_property("background", "#89b4fa").unwrap(); // blue accent
+                    s.set_property("color", "#1e1e2e").unwrap();
+                } else {
+                    s.set_property("background", "#313244").unwrap();
+                    s.set_property("color", "#cdd6f4").unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// Scale a 5-bit luma value to 8-bit by bit-replication: 0→0, 31→255.
@@ -1497,6 +1650,9 @@ fn setup_app(
 
     let app = Rc::new(RefCell::new(App::new(ctx, perf_label, initial_state)));
 
+    // iOS toolbar — injected here; hidden on non-touch via CSS media query
+    App::setup_ios_toolbar(&app, document);
+
     // Save
     {
         let app_c = app.clone();
@@ -1562,31 +1718,33 @@ fn setup_app(
         load_btn.add_event_listener_with_callback("click", load_cb.as_ref().unchecked_ref())?;
         load_cb.forget();
 
-        // Hidden-input change handler (fallback path)
+        // Hidden-input change handler (fallback for browsers without showOpenFilePicker)
         let app_c2 = app.clone();
-        let input_c2 = upload_input.clone();
-        let change_cb = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-            if let Some(files) = input_c2.files()
-                && let Some(file) = files.get(0)
-            {
-                let reader = FileReader::new().unwrap();
-                let app_cc = app_c2.clone();
-                let on_load = Closure::wrap(Box::new(move |e: ProgressEvent| {
-                    let reader = e.target().unwrap().dyn_into::<FileReader>().unwrap();
-                    if let Ok(result) = reader.result()
-                        && let Ok(ab) = result.dyn_into::<js_sys::ArrayBuffer>()
-                    {
-                        let data = js_sys::Uint8Array::new(&ab).to_vec();
-                        match app_cc.borrow_mut().import_state(&data) {
-                            Ok(()) => web_sys::console::log_1(&"State loaded.".into()),
-                            Err(e) => web_sys::console::error_1(&e.into()),
-                        }
-                    }
-                }) as Box<dyn FnMut(_)>);
-                reader.set_onload(Some(on_load.as_ref().unchecked_ref()));
-                on_load.forget();
-                let _ = reader.read_as_array_buffer(&file);
+        let change_cb = Closure::wrap(Box::new(move |e: web_sys::Event| {
+            let input = e.target().unwrap().dyn_into::<HtmlInputElement>().unwrap();
+            let files = input.files().unwrap();
+            if files.length() == 0 {
+                return;
             }
+            let file = files.get(0).unwrap();
+            let reader = FileReader::new().unwrap();
+            let app_c3 = app_c2.clone();
+            let reader_c = reader.clone();
+            let onload = Closure::wrap(Box::new(move |_e: web_sys::ProgressEvent| {
+                let buf = reader_c.result().unwrap();
+                let arr = js_sys::Uint8Array::new(&buf);
+                let data = arr.to_vec();
+                let mut app = app_c3.borrow_mut();
+                match app.import_state(&data) {
+                    Ok(()) => web_sys::console::log_1(&"State loaded (fallback).".into()),
+                    Err(e) => web_sys::console::error_1(&e.into()),
+                }
+            }) as Box<dyn FnMut(_)>);
+            reader
+                .add_event_listener_with_callback("load", onload.as_ref().unchecked_ref())
+                .unwrap();
+            onload.forget();
+            reader.read_as_array_buffer(&file).unwrap();
         }) as Box<dyn FnMut(_)>);
         upload_input
             .add_event_listener_with_callback("change", change_cb.as_ref().unchecked_ref())?;
@@ -1597,250 +1755,297 @@ fn setup_app(
     {
         let app_c = app.clone();
         let cb = Closure::wrap(Box::new(move || {
-            let ok = web_sys::window()
-                .unwrap()
-                .confirm_with_message("Reset all state? This cannot be undone.")
-                .unwrap_or(false);
-            if ok {
-                app_c.borrow_mut().reset_state();
-                web_sys::console::log_1(&"State reset.".into());
-            }
+            app_c.borrow_mut().reset_state();
         }) as Box<dyn FnMut()>);
         reset_btn.add_event_listener_with_callback("click", cb.as_ref().unchecked_ref())?;
         cb.forget();
     }
 
-    setup_keyboard_events(&hidden_input, app.clone())?;
-    let _ = hidden_input.focus();
-    start_animation_loop(window.clone(), app)
-}
+    // keydown — handle special keys and modifier combos; also tracks held keys.
+    {
+        let app_c = app.clone();
+        let hi_c = hidden_input.clone();
+        // We need to suppress the following `input` event when keydown consumed the key.
+        // Use a shared flag cell.
+        let suppress = Rc::new(RefCell::new(false));
+        let suppress_c = suppress.clone();
 
-fn setup_keyboard_events(
-    hidden_input: &HtmlInputElement,
-    app: Rc<RefCell<App>>,
-) -> Result<(), JsValue> {
-    // Track whether keydown already handled the current keystroke so the
-    // `input` event handler can skip it.  Shared between the two closures.
-    let consumed = Rc::new(RefCell::new(false));
-
-    // keydown — handles everything: special keys, cursor keys, modifier combos.
-    // Returns true when the key is fully handled so `input` can be suppressed.
-    let app_c = app.clone();
-    let consumed_c = consumed.clone();
-    let kd = Closure::wrap(Box::new(move |e: KeyboardEvent| {
-        let k = e.key();
-        let code = e.code();
-        let ctrl = e.ctrl_key();
-        let alt = e.alt_key();
-        let meta = e.meta_key();
-
-        app_c.borrow_mut().keys_pressed.insert(k.clone());
-
-        let did_consume = app_c
-            .borrow_mut()
-            .handle_keydown(&k, &code, ctrl, alt, meta);
-        *consumed_c.borrow_mut() = did_consume;
-        if did_consume {
-            e.prevent_default();
-        }
-    }) as Box<dyn FnMut(_)>);
-    hidden_input.add_event_listener_with_callback("keydown", kd.as_ref().unchecked_ref())?;
-    kd.forget();
-
-    let app_c = app.clone();
-    let ku = Closure::wrap(Box::new(move |e: KeyboardEvent| {
-        app_c.borrow_mut().keys_pressed.remove(&e.key());
-    }) as Box<dyn FnMut(_)>);
-    hidden_input.add_event_listener_with_callback("keyup", ku.as_ref().unchecked_ref())?;
-    ku.forget();
-
-    // input event — handles plain printable characters on desktop and the iOS
-    // virtual keyboard. Skipped if keydown already consumed the keystroke.
-    let app_c = app.clone();
-    let consumed_c = consumed.clone();
-    let hi = hidden_input.clone();
-    let on_input = Closure::wrap(Box::new(move |_e: web_sys::Event| {
-        let val = hi.value();
-        hi.set_value("");
-        if *consumed_c.borrow() {
-            *consumed_c.borrow_mut() = false;
-            return;
-        }
-        if !val.is_empty() {
-            let mut a = app_c.borrow_mut();
-            for c in val.chars() {
-                a.uart.push_char(c);
+        let keydown_cb = Closure::wrap(Box::new(move |e: KeyboardEvent| {
+            let key = e.key();
+            let code = e.code();
+            let ctrl = e.ctrl_key();
+            let alt = e.alt_key();
+            let meta = e.meta_key();
+            let consumed = app_c
+                .borrow_mut()
+                .handle_keydown(&key, &code, ctrl, alt, meta);
+            if consumed {
+                e.prevent_default();
+                *suppress_c.borrow_mut() = true;
+            } else {
+                *suppress_c.borrow_mut() = false;
             }
+        }) as Box<dyn FnMut(_)>);
+        hidden_input
+            .add_event_listener_with_callback("keydown", keydown_cb.as_ref().unchecked_ref())?;
+        keydown_cb.forget();
+
+        // input — fires for every character that reaches the hidden input.
+        // Clear the input value so it never grows; extract the typed character.
+        // Also apply any armed iOS sticky modifier before passing the character through.
+        let app_c2 = app.clone();
+        let doc_c = document.clone();
+        let input_cb = Closure::wrap(Box::new(move |_e: web_sys::Event| {
+            if *suppress.borrow() {
+                *suppress.borrow_mut() = false;
+                hi_c.set_value("");
+                return;
+            }
+            let val = hi_c.value();
+            hi_c.set_value("");
+            for ch in val.chars() {
+                // ── iOS sticky modifiers ─────────────────────────────────────
+                let (ios_ctrl, ios_alt) = {
+                    let mut a = app_c2.borrow_mut();
+                    let mods = (a.ios_ctrl, a.ios_alt);
+                    a.ios_ctrl = false;
+                    a.ios_alt = false;
+                    mods
+                };
+                if ios_ctrl || ios_alt {
+                    // Visually un-arm the buttons now the modifier is consumed.
+                    App::update_modifier_buttons(&doc_c, false, false);
+                    // Synthesise a code string from the character so handle_keydown
+                    // can do its normal Ctrl/Alt encoding.
+                    let code = if ch.is_ascii_alphabetic() {
+                        format!("Key{}", ch.to_ascii_uppercase())
+                    } else {
+                        match ch {
+                            '-' => "Minus".to_string(),
+                            '=' => "Equal".to_string(),
+                            '[' => "BracketLeft".to_string(),
+                            ']' => "BracketRight".to_string(),
+                            '\\' => "Backslash".to_string(),
+                            '1'..='9' => format!("Digit{}", ch),
+                            '0' => "Digit0".to_string(),
+                            _ => String::new(),
+                        }
+                    };
+                    let consumed = app_c2.borrow_mut().handle_keydown(
+                        &ch.to_string(),
+                        &code,
+                        ios_ctrl,
+                        ios_alt,
+                        false,
+                    );
+                    if consumed {
+                        continue;
+                    }
+                }
+                // ── end iOS sticky modifiers ─────────────────────────────────
+                app_c2.borrow_mut().uart.push_char(ch);
+            }
+        }) as Box<dyn FnMut(_)>);
+        hidden_input
+            .add_event_listener_with_callback("input", input_cb.as_ref().unchecked_ref())?;
+        input_cb.forget();
+    }
+
+    // rAF loop
+    let perf = window.performance().unwrap();
+    let window_c = window.clone();
+    let raf_cb: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> = Rc::new(RefCell::new(None));
+    let raf_cb_c = raf_cb.clone();
+    *raf_cb.borrow_mut() = Some(Closure::wrap(Box::new(move |now: f64| {
+        if let Err(e) = app.borrow_mut().update(now, &perf) {
+            web_sys::console::error_1(&format!("update error: {:?}", e).into());
         }
-    }) as Box<dyn FnMut(_)>);
-    hidden_input.add_event_listener_with_callback("input", on_input.as_ref().unchecked_ref())?;
-    on_input.forget();
-
-    Ok(())
-}
-
-fn start_animation_loop(window: web_sys::Window, app: Rc<RefCell<App>>) -> Result<(), JsValue> {
-    let perf = window.performance().ok_or("no performance object")?;
-    let f: Rc<RefCell<Option<Closure<dyn FnMut(f64)>>>> = Rc::new(RefCell::new(None));
-    let g = f.clone();
-    let wc = window.clone();
-    *g.borrow_mut() = Some(Closure::wrap(Box::new(move |now: f64| {
-        app.borrow_mut().update(now, &perf).unwrap();
-        wc.request_animation_frame(f.borrow().as_ref().unwrap().as_ref().unchecked_ref())
+        window_c
+            .request_animation_frame(raf_cb_c.borrow().as_ref().unwrap().as_ref().unchecked_ref())
             .unwrap();
     }) as Box<dyn FnMut(f64)>));
-    window.request_animation_frame(g.borrow().as_ref().unwrap().as_ref().unchecked_ref())?;
+    window
+        .request_animation_frame(raf_cb.borrow().as_ref().unwrap().as_ref().unchecked_ref())
+        .unwrap();
+
     Ok(())
 }
 
 // ── File picker helpers ───────────────────────────────────────────────────────
 
-async fn save_via_picker(win: &JsValue, data: &[u8]) -> Result<(), JsValue> {
+async fn save_via_picker(window: &JsValue, data: &[u8]) -> Result<(), JsValue> {
     let opts = js_sys::Object::new();
-    Reflect::set(&opts, &"suggestedName".into(), &"riscv_state.riscv".into())?;
-    let show = Reflect::get(win, &"showSaveFilePicker".into())?.dyn_into::<js_sys::Function>()?;
-    let fh = JsFuture::from(show.call1(win, &opts)?.dyn_into::<js_sys::Promise>()?).await?;
-    let create_writable =
-        Reflect::get(&fh, &"createWritable".into())?.dyn_into::<js_sys::Function>()?;
-    let writable =
-        JsFuture::from(create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
+    let types = js_sys::Array::new();
+    let t = js_sys::Object::new();
+    Reflect::set(&t, &"description".into(), &"RISC-V State".into())?;
+    let accept = js_sys::Object::new();
+    Reflect::set(&accept, &"application/octet-stream".into(), &{
+        let a = js_sys::Array::new();
+        a.push(&".riscv".into());
+        a.into()
+    })?;
+    Reflect::set(&t, &"accept".into(), &accept)?;
+    types.push(&t);
+    Reflect::set(&opts, &"types".into(), &types)?;
+    Reflect::set(&opts, &"suggestedName".into(), &"state.riscv".into())?;
+
+    let picker_fn = Reflect::get(window, &"showSaveFilePicker".into())?;
+    let picker_fn: &js_sys::Function = picker_fn.unchecked_ref();
+    let handle = JsFuture::from(js_sys::Promise::from(picker_fn.call1(window, &opts)?)).await?;
+
+    let writable_fn = Reflect::get(&handle, &"createWritable".into())?;
+    let writable_fn: &js_sys::Function = writable_fn.unchecked_ref();
+    let writable = JsFuture::from(js_sys::Promise::from(writable_fn.call0(&handle)?)).await?;
+
     let arr = js_sys::Uint8Array::from(data);
-    let write_fn = Reflect::get(&writable, &"write".into())?.dyn_into::<js_sys::Function>()?;
-    JsFuture::from(
-        write_fn
-            .call1(&writable, &arr)?
-            .dyn_into::<js_sys::Promise>()?,
-    )
-    .await?;
-    let close_fn = Reflect::get(&writable, &"close".into())?.dyn_into::<js_sys::Function>()?;
-    JsFuture::from(close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?).await?;
+    let write_fn = Reflect::get(&writable, &"write".into())?;
+    let write_fn: &js_sys::Function = write_fn.unchecked_ref();
+    JsFuture::from(js_sys::Promise::from(write_fn.call1(&writable, &arr)?)).await?;
+
+    let close_fn = Reflect::get(&writable, &"close".into())?;
+    let close_fn: &js_sys::Function = close_fn.unchecked_ref();
+    JsFuture::from(js_sys::Promise::from(close_fn.call0(&writable)?)).await?;
+
     Ok(())
 }
 
 fn save_via_blob(document: &Document, data: &[u8]) {
     let arr = js_sys::Uint8Array::from(data);
     let parts = js_sys::Array::new();
-    parts.push(&arr);
-    let props = BlobPropertyBag::new();
-    props.set_type("application/octet-stream");
-    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &props)
-        && let Ok(url) = Url::create_object_url_with_blob(&blob)
-        && let Ok(Ok(a)) = document
-            .create_element("a")
-            .map(|e| e.dyn_into::<HtmlAnchorElement>())
-    {
-        a.set_href(&url);
-        a.set_download("riscv_state.riscv");
-        a.click();
-        let _ = Url::revoke_object_url(&url);
-    }
+    parts.push(&arr.buffer());
+    let opts = BlobPropertyBag::new();
+    opts.set_type("application/octet-stream");
+    let blob = Blob::new_with_buffer_source_sequence_and_options(&parts, &opts).unwrap();
+    let url = Url::create_object_url_with_blob(&blob).unwrap();
+    let a = document
+        .create_element("a")
+        .unwrap()
+        .dyn_into::<HtmlAnchorElement>()
+        .unwrap();
+    a.set_href(&url);
+    a.set_download("state.riscv");
+    document.body().unwrap().append_child(&a).unwrap();
+    a.click();
+    document.body().unwrap().remove_child(&a).unwrap();
+    Url::revoke_object_url(&url).unwrap();
 }
 
-/// Returns Ok(None) if the user cancelled the picker.
-async fn load_via_picker(win: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
-    let show = Reflect::get(win, &"showOpenFilePicker".into())?.dyn_into::<js_sys::Function>()?;
-    let result = JsFuture::from(show.call0(win)?.dyn_into::<js_sys::Promise>()?).await;
-    let list = match result {
+async fn load_via_picker(window: &JsValue) -> Result<Option<Vec<u8>>, JsValue> {
+    let opts = js_sys::Object::new();
+    let types = js_sys::Array::new();
+    let t = js_sys::Object::new();
+    Reflect::set(&t, &"description".into(), &"RISC-V State".into())?;
+    let accept = js_sys::Object::new();
+    Reflect::set(&accept, &"application/octet-stream".into(), &{
+        let a = js_sys::Array::new();
+        a.push(&".riscv".into());
+        a.into()
+    })?;
+    Reflect::set(&t, &"accept".into(), &accept)?;
+    types.push(&t);
+    Reflect::set(&opts, &"types".into(), &types)?;
+    Reflect::set(&opts, &"multiple".into(), &false.into())?;
+
+    let picker_fn = Reflect::get(window, &"showOpenFilePicker".into())?;
+    let picker_fn: &js_sys::Function = picker_fn.unchecked_ref();
+    let result = JsFuture::from(js_sys::Promise::from(picker_fn.call1(window, &opts)?)).await;
+
+    let handles = match result {
         Err(e) => {
-            // AbortError means the user cancelled — not a real error
-            let name = Reflect::get(&e, &"name".into()).unwrap_or(JsValue::UNDEFINED);
-            if name == JsValue::from_str("AbortError") {
+            // AbortError means user cancelled — return None, not an error.
+            let name = Reflect::get(&e, &"name".into())
+                .ok()
+                .and_then(|v| v.as_string())
+                .unwrap_or_default();
+            if name == "AbortError" {
                 return Ok(None);
             }
             return Err(e);
         }
         Ok(v) => v,
     };
-    let fh = Reflect::get(&list, &"0".into())?;
-    let get_file = Reflect::get(&fh, &"getFile".into())?.dyn_into::<js_sys::Function>()?;
-    let file = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
-    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
-    let ab = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
-    Ok(Some(
-        js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec(),
-    ))
+
+    let handle = js_sys::Array::from(&handles).get(0);
+    let file_fn = Reflect::get(&handle, &"getFile".into())?;
+    let file_fn: &js_sys::Function = file_fn.unchecked_ref();
+    let file = JsFuture::from(js_sys::Promise::from(file_fn.call0(&handle)?)).await?;
+
+    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?;
+    let ab_fn: &js_sys::Function = ab_fn.unchecked_ref();
+    let ab = JsFuture::from(js_sys::Promise::from(ab_fn.call0(&file)?)).await?;
+
+    Ok(Some(js_sys::Uint8Array::new(&ab).to_vec()))
 }
 
-// ── OPFS ─────────────────────────────────────────────────────────────────────
+// ── OPFS helpers ─────────────────────────────────────────────────────────────
 
-async fn opfs_dir() -> Result<JsValue, JsValue> {
-    let window: JsValue = web_sys::window().unwrap().into();
-    let navigator = Reflect::get(&window, &"navigator".into())?;
-    if !navigator.is_object() {
-        return Err(JsValue::from_str("navigator is not available"));
-    }
-    let storage = Reflect::get(&navigator, &"storage".into())?;
-    if !storage.is_object() {
-        return Err(JsValue::from_str(
-            "navigator.storage is not available (non-secure context or unsupported browser)",
-        ));
-    }
-    let get_dir = Reflect::get(&storage, &"getDirectory".into())?.dyn_into::<js_sys::Function>()?;
-    let dir = JsFuture::from(get_dir.call0(&storage)?.dyn_into::<js_sys::Promise>()?).await?;
-    Ok(dir)
-}
-
-pub async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
-    let dir = match opfs_dir().await {
-        Ok(d) => d,
-        Err(_) => return Ok(()), // OPFS unavailable — skip silently
-    };
-
-    let opts = js_sys::Object::new();
-    Reflect::set(&opts, &"create".into(), &JsValue::TRUE)?;
-    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?.dyn_into::<js_sys::Function>()?;
-    let fh = JsFuture::from(
-        get_fh
-            .call2(&dir, &OPFS_FILENAME.into(), &opts)?
-            .dyn_into::<js_sys::Promise>()?,
+async fn opfs_write(data: &[u8]) -> Result<(), JsValue> {
+    let root = JsFuture::from(
+        Reflect::get(&web_sys::window().unwrap().navigator(), &"storage".into())?
+            .dyn_into::<web_sys::StorageManager>()?
+            .get_directory(),
     )
     .await?;
 
-    let create_writable =
-        Reflect::get(&fh, &"createWritable".into())?.dyn_into::<js_sys::Function>()?;
-    let writable =
-        JsFuture::from(create_writable.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
+    let file_handle = JsFuture::from(js_sys::Promise::from({
+        let get_fn = Reflect::get(&root, &"getFileHandle".into())?;
+        let get_fn: &js_sys::Function = get_fn.unchecked_ref();
+        let opts = js_sys::Object::new();
+        Reflect::set(&opts, &"create".into(), &true.into())?;
+        get_fn.call2(&root, &OPFS_FILENAME.into(), &opts)?
+    }))
+    .await?;
+
+    let writable = JsFuture::from(js_sys::Promise::from({
+        let cw_fn = Reflect::get(&file_handle, &"createWritable".into())?;
+        let cw_fn: &js_sys::Function = cw_fn.unchecked_ref();
+        cw_fn.call0(&file_handle)?
+    }))
+    .await?;
 
     let arr = js_sys::Uint8Array::from(data);
-    let write_fn = Reflect::get(&writable, &"write".into())?.dyn_into::<js_sys::Function>()?;
-    JsFuture::from(
-        write_fn
-            .call1(&writable, &arr)?
-            .dyn_into::<js_sys::Promise>()?,
-    )
-    .await?;
+    let write_fn = Reflect::get(&writable, &"write".into())?;
+    let write_fn: &js_sys::Function = write_fn.unchecked_ref();
+    JsFuture::from(js_sys::Promise::from(write_fn.call1(&writable, &arr)?)).await?;
 
-    let close_fn = Reflect::get(&writable, &"close".into())?.dyn_into::<js_sys::Function>()?;
-    JsFuture::from(close_fn.call0(&writable)?.dyn_into::<js_sys::Promise>()?).await?;
+    let close_fn = Reflect::get(&writable, &"close".into())?;
+    let close_fn: &js_sys::Function = close_fn.unchecked_ref();
+    JsFuture::from(js_sys::Promise::from(close_fn.call0(&writable)?)).await?;
 
     Ok(())
 }
 
 async fn opfs_read() -> Result<Option<Vec<u8>>, JsValue> {
-    let dir = match opfs_dir().await {
-        Ok(d) => d,
-        Err(_) => return Ok(None), // OPFS unavailable — no saved state
-    };
-
-    let get_fh = Reflect::get(&dir, &"getFileHandle".into())?.dyn_into::<js_sys::Function>()?;
-    let fh = match JsFuture::from(
-        get_fh
-            .call1(&dir, &OPFS_FILENAME.into())?
-            .dyn_into::<js_sys::Promise>()?,
+    let root = JsFuture::from(
+        Reflect::get(&web_sys::window().unwrap().navigator(), &"storage".into())?
+            .dyn_into::<web_sys::StorageManager>()?
+            .get_directory(),
     )
+    .await?;
+
+    let get_fn = Reflect::get(&root, &"getFileHandle".into())?;
+    let get_fn: &js_sys::Function = get_fn.unchecked_ref();
+    let opts = js_sys::Object::new();
+    Reflect::set(&opts, &"create".into(), &false.into())?;
+
+    let file_handle = match JsFuture::from(js_sys::Promise::from(get_fn.call2(
+        &root,
+        &OPFS_FILENAME.into(),
+        &opts,
+    )?))
     .await
     {
-        Ok(v) => v,
         Err(_) => return Ok(None), // file doesn't exist yet
+        Ok(h) => h,
     };
 
-    let get_file = Reflect::get(&fh, &"getFile".into())?.dyn_into::<js_sys::Function>()?;
-    let file = JsFuture::from(get_file.call0(&fh)?.dyn_into::<js_sys::Promise>()?).await?;
+    let file_fn = Reflect::get(&file_handle, &"getFile".into())?;
+    let file_fn: &js_sys::Function = file_fn.unchecked_ref();
+    let file = JsFuture::from(js_sys::Promise::from(file_fn.call0(&file_handle)?)).await?;
 
-    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?.dyn_into::<js_sys::Function>()?;
-    let ab = JsFuture::from(ab_fn.call0(&file)?.dyn_into::<js_sys::Promise>()?).await?;
+    let ab_fn = Reflect::get(&file, &"arrayBuffer".into())?;
+    let ab_fn: &js_sys::Function = ab_fn.unchecked_ref();
+    let ab = JsFuture::from(js_sys::Promise::from(ab_fn.call0(&file)?)).await?;
 
-    Ok(Some(
-        js_sys::Uint8Array::new(&ab.dyn_into::<js_sys::ArrayBuffer>()?.into()).to_vec(),
-    ))
+    Ok(Some(js_sys::Uint8Array::new(&ab).to_vec()))
 }

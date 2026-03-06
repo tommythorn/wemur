@@ -7,7 +7,16 @@ edition = "2024"
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
-web-sys = { version = "0.3", features = ["Document", "Element", "HtmlInputElement", "HtmlHeadElement", "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "Window", "Performance", "HtmlElement", "Event", "EventTarget", "KeyboardEvent", "MouseEvent", "console", "HtmlButtonElement", "HtmlAnchorElement", "Blob", "BlobPropertyBag", "Url", "File", "FileList", "FileReader", "ProgressEvent"] }
+web-sys = { version = "0.3", features = [
+  "Document", "Element", "HtmlInputElement", "HtmlHeadElement",
+  "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData",
+  "Window", "Performance", "Event", "EventTarget",
+  "KeyboardEvent", "MouseEvent", "console",
+  "HtmlButtonElement", "HtmlAnchorElement",
+  "HtmlElement", "CssStyleDeclaration",
+  "Blob", "BlobPropertyBag", "Url",
+  "File", "FileList", "FileReader", "ProgressEvent",
+  "Navigator", "StorageManager",]}
 console_error_panic_hook = "0.1"
 
 [lib]
