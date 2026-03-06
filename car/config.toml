@@ -1,0 +1,6 @@
+[build]
+target = "riscv32imac-unknown-none-elf"
+
+[target.riscv32imac-unknown-none-elf]
+# rust-lld ships with rustup — no separate cross-toolchain needed on macOS/Linux.
+linker = "rust-lld"

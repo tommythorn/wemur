@@ -105,7 +105,7 @@ impl Uart {
 //   0x00  WIDTH   r/w — shadow display width
 //   0x04  HEIGHT  r/w — shadow display height
 //   0x08  BASE    r/w — shadow RAM address of pixel 0
-//   0x0C  OFFSET  r/w — shadow scroll offset (wraps within WIDTH×HEIGHT)
+//   0x0C  OFFSET  r/w — depricated, ignored
 //   0x10  FRAME   r/o — free-running vsync counter; increments after each
 //                       shadow→live latch, so changes exactly once per frame
 //
@@ -148,8 +148,7 @@ impl VideoRegs {
         self.width = self.sh_width;
         self.height = self.sh_height;
         self.base = self.sh_base;
-        let total = self.sh_width * self.sh_height;
-        self.offset = if total > 0 { self.sh_offset % total } else { 0 };
+        self.offset = 0;
         self.frame = self.frame.wrapping_add(1);
     }
 
@@ -1122,111 +1121,24 @@ impl App {
     }
 
     fn render_fb(&mut self) -> Result<(), JsValue> {
-        let w = self.video.width as usize;
-        let h = self.video.height as usize;
-        let total = w * h;
-        let off = self.video.offset as usize;
-
-        // YUV 4:2:0 5.6.6 requires even dimensions and a 2×2-block-aligned offset.
-        debug_assert_eq!(w & 1, 0);
-        debug_assert_eq!(h & 1, 0);
-        debug_assert_eq!(off & 1, 0);
-        debug_assert_eq!((off / w) & 1, 0);
-
-        // Translate VID_BASE to a RAM slice index once.  If the framebuffer
-        // lies outside RAM (misconfigured VID_BASE) render solid black.
-        let Some(base_off) =
-            RiscVCpu::ram_off(self.video.base).filter(|&b| b + total <= self.cpu.ram.len())
-        else {
-            self.framebuffer_rgba.fill(0);
-            let img = ImageData::new_with_u8_clamped_array_and_sh(
-                wasm_bindgen::Clamped(&self.framebuffer_rgba),
-                w as u32,
-                h as u32,
-            )?;
-            return self.ctx.put_image_data(&img, 0.0, 0.0);
-        };
-        let fb = &self.cpu.ram[base_off..base_off + total];
-        let dst = &mut self.framebuffer_rgba;
-
-        // Two ring-buffer pointers, always a width apart.
-        // Advance by 2 per column-pair; wrap by subtraction (no division).
-        let mut p0 = off;
-        let mut p1 = if off + w < total {
-            off + w
-        } else {
-            off + w - total
-        };
-
-        for r2 in 0..h / 2 {
-            let r = r2 * 2;
-            for c2 in 0..w / 2 {
-                let c = c2 * 2;
-
-                // Four bytes: (even_row, even_col), (even_row, odd_col),
-                //             (odd_row,  even_col), (odd_row,  odd_col)
-                let b0 = fb[p0];
-                let b1 = fb[p0 + 1];
-                let b2 = fb[p1];
-                let b3 = fb[p1 + 1];
-
-                // Reconstruct 6-bit U and V from the upper 3 bits of each pair.
-                let u_raw = (b0 >> 5 << 3) | (b1 >> 5);
-                let v_raw = (b2 >> 5 << 3) | (b3 >> 5);
-
-                // Scale to 8-bit and centre at 0 for BT.601 (neutral = 128 → 0).
-                let u_c = scale6(u_raw) as i32 - 128;
-                let v_c = scale6(v_raw) as i32 - 128;
-
-                // Precompute chroma-only fixed-point terms (×1024) shared by
-                // all four pixels.  BT.601 full-swing coefficients:
-                //   R = Y + 1.13983·V  → Y + (1167·v_c >> 10)
-                //   G = Y - 0.39465·U - 0.58060·V → Y + ((-404·u_c - 594·v_c) >> 10)
-                //   B = Y + 2.03211·U  → Y + (2081·u_c >> 10)
-                let cr = 1167 * v_c;
-                let cg = -404 * u_c - 594 * v_c;
-                let cb = 2081 * u_c;
-
-                // Emit four pixels, each with its own 5-bit luma.
-                for (b, row, col) in [
-                    (b0, r, c),
-                    (b1, r, c + 1),
-                    (b2, r + 1, c),
-                    (b3, r + 1, c + 1),
-                ] {
-                    let y = scale5(b & 0x1F) as i32 * 1024;
-                    let o = (row * w + col) * 4;
-                    dst[o] = ((y + cr) >> 10).clamp(0, 255) as u8;
-                    dst[o + 1] = ((y + cg) >> 10).clamp(0, 255) as u8;
-                    dst[o + 2] = ((y + cb) >> 10).clamp(0, 255) as u8;
-                    dst[o + 3] = 255;
-                }
-
-                // Advance pointers by 2, wrapping at buffer end.
-                p0 += 2;
-                if p0 >= total {
-                    p0 -= total;
-                }
-                p1 += 2;
-                if p1 >= total {
-                    p1 -= total;
-                }
-            }
-            // Skip the odd row already handled by p1.
-            p0 += w;
-            if p0 >= total {
-                p0 -= total;
-            }
-            p1 += w;
-            if p1 >= total {
-                p1 -= total;
-            }
-        }
+        let w = self.video.width;
+        let h = self.video.height;
+	let mut s = (self.video.base - RAM_BASE) as usize;
+	let mut d = 0;
+        for _ in 0..h * w {
+            let c = self.cpu.ram[s] as u16 | (self.cpu.ram[s + 1] as u16) << 8;
+            self.framebuffer_rgba[d] = scale5(c >> 11) as u8;
+            self.framebuffer_rgba[d + 1] = scale6(c >> 5 & 63) as u8;
+            self.framebuffer_rgba[d + 2] = scale5(c & 31) as u8;
+            self.framebuffer_rgba[d + 3] = 255;
+	    s += 2;
+	    d += 4;
+	}
 
         let img = ImageData::new_with_u8_clamped_array_and_sh(
-            wasm_bindgen::Clamped(dst),
-            w as u32,
-            h as u32,
+            wasm_bindgen::Clamped(&self.framebuffer_rgba),
+            w,
+            h,
         )?;
         self.ctx.put_image_data(&img, 0.0, 0.0)
     }
@@ -1282,15 +1194,15 @@ impl App {
         if self.cpu.dirty {
             self.cpu.dirty = false;
 
-            let w = self.video.width as usize;
-            let h = self.video.height as usize;
+            let w = self.video.width;
+            let h = self.video.height;
             let total = w * h;
             if let Some(canvas) = self.ctx.canvas()
-                && (canvas.width() != w as u32 || canvas.height() != h as u32)
+                && (canvas.width() != w || canvas.height() != h)
             {
-                canvas.set_width(w as u32);
-                canvas.set_height(h as u32);
-                self.framebuffer_rgba.resize(total * 4, 0);
+                canvas.set_width(w);
+                canvas.set_height(h);
+                self.framebuffer_rgba.resize(total as usize * 4, 0);
             }
             self.render_fb()?;
 
@@ -1312,8 +1224,8 @@ impl App {
         if now - self.last_log >= LOG_INTVL {
             let mips = self.cycles_per_frame as f64 * TARGET_HZ / 1_000_000.0;
             let msg = format!(
-                "{} cycles/frame  ({:.1} MIPS @ {}Hz)",
-                self.cycles_per_frame, mips, TARGET_HZ as u32
+                "{} cycles/frame  ({mips:.1} MIPS @ {TARGET_HZ} Hz)",
+                self.cycles_per_frame
             );
             web_sys::console::log_1(&msg.clone().into());
             self.perf_label.set_text_content(Some(&msg));
@@ -1520,15 +1432,15 @@ impl App {
     }
 }
 
-/// Scale a 5-bit luma value to 8-bit by bit-replication: 0→0, 31→255.
+/// Scale a 5-bit value to 8-bit by bit-replication: 0→0, 31→255.
 #[inline(always)]
-fn scale5(v: u8) -> u8 {
+fn scale5(v: u16) -> u16 {
     (v << 3) | (v >> 2)
 }
 
-/// Scale a 6-bit chroma value to 8-bit by bit-replication: 0→0, 63→255.
+/// Scale a 6-bit value to 8-bit by bit-replication: 0→0, 63→255.
 #[inline(always)]
-fn scale6(v: u8) -> u8 {
+fn scale6(v: u16) -> u16 {
     (v << 2) | (v >> 4)
 }
 

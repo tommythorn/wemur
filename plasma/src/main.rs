@@ -1,6 +1,6 @@
 //! Neon Plasma — bare-metal RV32IMC demo
 //!
-//! YUV 4:2:0 5.6.6 framebuffer at 640×480.
+//! RGB 5:6:5 HiColor framebuffer at 640×480 (each pixel is one u16).
 //! Move the crosshair with WASD or arrow keys.
 //! Any other key flips the color phase for one frame.
 
@@ -11,10 +11,6 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 // ── Entry stub ────────────────────────────────────────────────────────────────
-// Placed in its own section so the linker script can guarantee it sits at
-// 0x2000_0000 (the reset PC).  All it does is set up SP and jump to Rust.
-// SP is already set by gen-state.py, but restating it here is harmless and
-// makes the demo self-contained if loaded another way.
 global_asm!(
     ".section .text._start, \"ax\"",
     ".global _start",
@@ -31,9 +27,9 @@ const VID_FRAME_REG: u32 = 0x1000_0010; // read:  free-running vsync counter
 const UART_TX_REG:   u32 = 0x1010_0000; // write: transmit byte
 const UART_RX_REG:   u32 = 0x1010_0004; // read:  bit31=empty, bits[7:0]=char
 
-const FB_ADDR: u32  = 0x2020_0000;
-const W: usize      = 640;
-const H: usize      = 480;
+const FB_ADDR: u32 = 0x2020_0000;
+const W: usize     = 640;
+const H: usize     = 480;
 
 // ── MMIO primitives ───────────────────────────────────────────────────────────
 
@@ -51,7 +47,6 @@ fn uart_puts(s: &[u8]) {
     for &c in s { unsafe { wr32(UART_TX_REG, c as u32) } }
 }
 
-// Print a u32 in decimal — useful for debugging without an allocator.
 fn uart_u32(mut v: u32) {
     if v == 0 { unsafe { wr32(UART_TX_REG, b'0' as u32) }; return; }
     let mut buf = [0u8; 10];
@@ -88,37 +83,23 @@ static SIN8: [i8; 256] = [
 #[inline(always)]
 fn s8(phase: u8) -> i16 { SIN8[phase as usize] as i16 }
 
-// ── YUV 4:2:0 5.6.6 pixel encoding ───────────────────────────────────────────
+// ── RGB565 pixel encoding ─────────────────────────────────────────────────────
 //
-// Lower 5 bits = Y (luma, 0–31).
-// Upper 3 bits = chroma nibble:
-//   even row, even col → U[5:3]    odd row, even col → V[5:3]
-//   even row, odd  col → U[2:0]    odd row, odd  col → V[2:0]
-//
-// Four adjacent pixels form a 2×2 block sharing one U and one V value.
+// Packs 8-bit R, G, B components into a single 16-bit word:
+//   bits [15:11] = R (5 bits, top 5 of the 8-bit value)
+//   bits [10: 5] = G (6 bits, top 6 of the 8-bit value)
+//   bits [ 4: 0] = B (5 bits, top 5 of the 8-bit value)
 
 #[inline(always)]
-fn encode(y: u8, u: u8, v: u8, row: usize, col: usize) -> u8 {
-    let src = if (row & 1) == 0 { u } else { v };
-    let c3  = if (col & 1) == 0 { src >> 3 } else { src & 7 };
-    (c3 << 5) | y.min(31)
+fn rgb565(r: u8, g: u8, b: u8) -> u16 {
+    ((r as u16 >> 3) << 11) | ((g as u16 >> 2) << 5) | (b as u16 >> 3)
 }
 
-// Write all four pixels of a 2×2 block.
+// Write a single pixel.
 #[inline(always)]
-unsafe fn write_block(r: usize, c: usize, y: u8, u: u8, v: u8) {
-    let b = (FB_ADDR as usize) + r * W + c;
-    (b         as *mut u8).write_volatile(encode(y, u, v, r,     c    ));
-    ((b +  1)  as *mut u8).write_volatile(encode(y, u, v, r,     c + 1));
-    ((b +  W)  as *mut u8).write_volatile(encode(y, u, v, r + 1, c    ));
-    ((b + W+1) as *mut u8).write_volatile(encode(y, u, v, r + 1, c + 1));
-}
-
-// Write a single pixel (for overlays drawn after the plasma).
-#[inline(always)]
-unsafe fn write_px(row: usize, col: usize, y: u8, u: u8, v: u8) {
-    let addr = (FB_ADDR as usize) + row * W + col;
-    (addr as *mut u8).write_volatile(encode(y, u, v, row, col));
+unsafe fn write_px(row: usize, col: usize, px: u16) {
+    let addr = (FB_ADDR as usize) + (row * W + col) * 2;
+    (addr as *mut u16).write_volatile(px);
 }
 
 // ── Plasma ────────────────────────────────────────────────────────────────────
@@ -126,12 +107,8 @@ unsafe fn write_px(row: usize, col: usize, y: u8, u: u8, v: u8) {
 fn render_plasma(t: u8, cx: i32, cy: i32, phase_flip: bool) {
     let hue_offset: u8 = if phase_flip { 128 } else { 0 };
 
-    for r2 in 0..(H / 2) {
-        let r = r2 * 2;
-        for c2 in 0..(W / 2) {
-            let c = c2 * 2;
-
-            // Compress spatial coordinates: 1 unit ≈ 4 pixels.
+    for r in 0..H {
+        for c in 0..W {
             let xp = (c >> 2) as u8;
             let yp = (r >> 2) as u8;
 
@@ -152,53 +129,72 @@ fn render_plasma(t: u8, cx: i32, cy: i32, phase_flip: bool) {
             let hue = ((sum.clamp(-380, 380) + 380) as u32 * 255 / 760) as u8;
             let hue = hue.wrapping_add(hue_offset);
 
-            // Derive U and V from the color wheel (90° separation).
-            let u = ((s8(hue)             + 127) >> 2) as u8;  // [0..63]
-            let v = ((s8(hue.wrapping_add(64)) + 127) >> 2) as u8;  // [0..63]
+            // Convert hue to RGB via a six-sector color wheel.
+            // Each sector spans 256/6 ≈ 43 steps.
+            let sector = (hue as u16 * 6) >> 8;          // 0..5
+            let frac   = ((hue as u16 * 6) & 0xFF) as u8; // 0..255 within sector
 
-            // Luma: a slower independent wave gives depth.
+            // Luma: a slower independent wave modulates brightness.
             let yph = xp.wrapping_sub(yp).wrapping_add(t);
-            let y   = (10 + ((s8(yph) + 127) >> 4)) as u8;  // [10..25]
+            // Brightness in [128..255] to keep colors vivid.
+            let bright = (128 + ((s8(yph) + 127) >> 1)) as u8;
 
-            unsafe { write_block(r, c, y, u, v); }
+            let (r8, g8, b8) = hue_to_rgb(sector as u8, frac, bright);
+
+            unsafe { write_px(r, c, rgb565(r8, g8, b8)); }
         }
+    }
+}
+
+/// Six-sector HSV→RGB with fixed saturation=1 and caller-supplied value.
+/// `sector` ∈ 0..5, `frac` ∈ 0..255, `val` ∈ 0..255.
+#[inline(always)]
+fn hue_to_rgb(sector: u8, frac: u8, val: u8) -> (u8, u8, u8) {
+    // p = val * (1 - sat) = 0  (sat fixed at 1)
+    // q = val * (1 - frac)     ascending-complement
+    // t_v = val * frac         descending-complement  (t renamed to avoid clash)
+    let q  = ((val as u16 * (255 - frac as u16)) >> 8) as u8;
+    let tv = ((val as u16 * frac as u16)          >> 8) as u8;
+    match sector {
+        0 => (val, tv,  0  ),
+        1 => (q,   val, 0  ),
+        2 => (0,   val, tv ),
+        3 => (0,   q,   val),
+        4 => (tv,  0,   val),
+        _ => (val, 0,   q  ),
     }
 }
 
 // ── Crosshair ─────────────────────────────────────────────────────────────────
 
 fn draw_crosshair(cx: i32, cy: i32) {
-    const ARM: i32 = 20;   // half-length of each arm
-    const GAP: i32 = 4;    // gap around centre
-    const Y:   u8  = 30;   // near-white luma
-    const U:   u8  = 32;   // neutral chroma → achromatic
-    const V:   u8  = 32;
+    const ARM: i32  = 20;
+    const GAP: i32  = 4;
+    // Bright white in RGB565.
+    const WHITE: u16 = 0xFFFF;
 
-    // Draw one arm from +GAP to +ARM, called twice with sign flipped.
     let arm = |sign: i32| {
         for d in GAP..=ARM {
             let d = sign * d;
-            // Horizontal pixel
             let hx = cx + d;
             if hx >= 0 && hx < W as i32 && cy >= 0 && cy < H as i32 {
-                unsafe { write_px(cy as usize, hx as usize, Y, U, V); }
+                unsafe { write_px(cy as usize, hx as usize, WHITE); }
             }
-            // Vertical pixel
             let vy = cy + d;
             if vy >= 0 && vy < H as i32 && cx >= 0 && cx < W as i32 {
-                unsafe { write_px(vy as usize, cx as usize, Y, U, V); }
+                unsafe { write_px(vy as usize, cx as usize, WHITE); }
             }
         }
-        // 3-pixel-wide serif tick at the tip
+        // 3-pixel-wide serif tick at the tip.
         let tip = sign * ARM;
         for t in -1i32..=1 {
             let hx = cx + tip; let ry = cy + t;
             if hx >= 0 && hx < W as i32 && ry >= 0 && ry < H as i32 {
-                unsafe { write_px(ry as usize, hx as usize, Y, U, V); }
+                unsafe { write_px(ry as usize, hx as usize, WHITE); }
             }
             let vy = cy + tip; let rx = cx + t;
             if vy >= 0 && vy < H as i32 && rx >= 0 && rx < W as i32 {
-                unsafe { write_px(vy as usize, rx as usize, Y, U, V); }
+                unsafe { write_px(vy as usize, rx as usize, WHITE); }
             }
         }
     };
@@ -233,19 +229,15 @@ impl Input {
                     _           => self.flash = true,
                 },
                 Esc::Got1b => {
-                    self.esc = if b == b'[' { Esc::GotBracket } else {
-                        // ESC+letter: alt key sequences (e.g. M-b word-back).
-                        // Treat the letter as a regular key for now.
-                        Esc::None
-                    };
+                    self.esc = if b == b'[' { Esc::GotBracket } else { Esc::None };
                 }
                 Esc::GotBracket => {
                     match b {
-                        b'A' => self.dy -= 1,  // ↑
-                        b'B' => self.dy += 1,  // ↓
-                        b'C' => self.dx += 1,  // →
-                        b'D' => self.dx -= 1,  // ←
-                        _    => {}             // F-keys, modifiers: ignore
+                        b'A' => self.dy -= 1,
+                        b'B' => self.dy += 1,
+                        b'C' => self.dx += 1,
+                        b'D' => self.dx -= 1,
+                        _    => {}
                     }
                     self.esc = Esc::None;
                 }
@@ -258,35 +250,27 @@ impl Input {
 
 #[no_mangle]
 pub extern "C" fn plasma_main() -> ! {
-    // Immediately write to UART — if this appears in the browser's UART
-    // output widget, the CPU reached our code.  If nothing appears, the
-    // binary is not starting at 0x2000_0000.
     uart_puts(b"\r\n[plasma] _start reached\r\n");
 
-    // Point the display at our framebuffer.
     unsafe { wr32(VID_BASE_REG, FB_ADDR); }
 
     uart_puts(b"[plasma] VID_BASE set, entering loop\r\n");
 
-    let mut cx: i32           = (W / 2) as i32;
-    let mut cy: i32           = (H / 2) as i32;
-    let mut t:  u8            = 0;
-    let mut last_frame: u32   = 0;
-    let mut input             = Input::new();
-    let mut debug_countdown   = 0u32;
-    const  SPEED: i32         = 6;  // pixels per key event
+    let mut cx: i32         = (W / 2) as i32;
+    let mut cy: i32         = (H / 2) as i32;
+    let mut t:  u8          = 0;
+    let mut last_frame: u32 = 0;
+    let mut input           = Input::new();
+    let mut debug_countdown = 0u32;
+    const  SPEED: i32       = 6;
 
     loop {
-        // Drain all pending UART bytes between frames.
         input.pump();
 
-        // Wait for the vsync counter to tick (emulator has rendered the last frame).
         let vf = unsafe { rd32(VID_FRAME_REG) };
         if vf == last_frame { continue; }
         last_frame = vf;
 
-        // Every ~90 frames (≈3 s at 30 Hz) log a heartbeat so we can confirm
-        // the vsync loop and render are running.  Remove once confirmed working.
         debug_countdown += 1;
         if debug_countdown >= 90 {
             uart_puts(b"[plasma] frame ");
@@ -295,15 +279,13 @@ pub extern "C" fn plasma_main() -> ! {
             debug_countdown = 0;
         }
 
-        // Apply accumulated input.
         cx = (cx + input.dx * SPEED).clamp(0, W as i32 - 1);
         cy = (cy + input.dy * SPEED).clamp(0, H as i32 - 1);
-        let flash  = input.flash;
-        input.dx   = 0;
-        input.dy   = 0;
+        let flash   = input.flash;
+        input.dx    = 0;
+        input.dy    = 0;
         input.flash = false;
 
-        // Render.
         render_plasma(t, cx, cy, flash);
         draw_crosshair(cx, cy);
 

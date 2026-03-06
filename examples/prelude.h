@@ -1,19 +1,22 @@
 #ifndef _PRELUDE_H
 #define _PRELUDE_H 1
 
-typedef unsigned int   u32;
-typedef          int   s32;
-typedef unsigned short u16;
-typedef          short s16;
-typedef unsigned char  u8;
-typedef          char  s8;
+typedef unsigned long long u64;
+typedef          long long s64;
+typedef unsigned int       u32;
+typedef          int       s32;
+typedef unsigned short     u16;
+typedef          short     s16;
+typedef unsigned char      u8;
+typedef          char      s8;
 
 void _start(void) __attribute__((section(".text.start")));
 int main(int, char**);
+
 static void vid_invert_char(int x, int y);
 static void putint(int x, void (*)(int));
 
-#define FB     ((volatile u8*)0x20200000)
+#define FB     ((volatile u16*)0x20200000)
 #define UARTX  ((volatile int*)0x10100000)
 #define UARTR  ((volatile int*)0x10100004)
 #define VIDREG ((volatile u32*)0x10000000)
@@ -36,22 +39,67 @@ enum vid_regs {
   vid_frameno
 };
 
-/* scroll_top mirrors VIDREG[vid_offset]: byte offset of the top-left pixel in the
-   ring buffer.  All character writes are adjusted by this value so that
-   logical row 0 always maps to whatever the current top of the display is. */
-static unsigned scroll_top = 0;
 static unsigned cursor_x, cursor_y, cursor_fg, cursor_bg;
 
 #define memset our_memset
-static void our_memset(void *p_void, int v, u32 size) {
-    // Much to improve here
+static void our_memset(void *d_, int v, u32 n) {
+    // Much to imdrove here
 
-    char *p = p_void;
-    char *p_end = p + size;
-    while (p != p_end)
-	*p++ = v;
+    u8 *d = d_;
+    u8 *d_end = d + n;
+
+    /*if (((n | (u32) d) & 7) == 0) {
+        u64 *d8 = (u64 *)d;
+        u64 *d8_end = (u64 *) (d + n);
+        u64 v8 = v | (v << 8);
+        v8 |= v8 << 16;
+        v8 |= v8 << 32;
+        while (d8 != d8_end)
+            *d8++ = v8;
+            } else*/ {
+        while (d != d_end)
+            *d++ = v;
+    }
 }
 
+#define memcpy our_memcpy
+static void our_memcpy(void *d_, void *s_, u32 n) {
+    // Much to improve here
+    u8 *d = d_;
+    u8 *s = s_;
+    u8 *d_end = d + n;
+
+    if (((n | (u32) d | (u32) d) & 7) == 0) {
+        u64 *d8 = (u64 *)d;
+        u64 *s8 = (u64 *)s;
+        u64 *d8_end = (u64 *) (d + n);
+        while (d8 != d8_end)
+            *d8++ = *s8++;
+    } else {
+        while (d != d_end)
+            *d++ = *s++;
+    }
+}
+
+#define memmove our_memmove
+static inline void our_memmove(void *d_, void *s_, u32 n) {
+    // Much to improve here
+    u8 *d = d_;
+    u8 *s = s_;
+
+    // Memmove has to deal with overlapping regions. The only
+    // problematic case is when they overlap and the source is before
+    // the destination, IOW s < d && d < s + n
+
+    if (s < d && d < s + n)
+        memcpy(d, s, n);
+    else {
+        d += n;
+        s += n;
+        while (d != (u8 *) d_)
+            *--d = *--s;
+    }
+}
 
 #define getchar console_getchar
 static int console_getchar(void) {
@@ -62,16 +110,16 @@ static int console_getchar(void) {
     const int DELTA = FPS/CURSOR_HZ/2;
     int f_flip = VIDREG[vid_frameno];
     while ((key = *UARTR) & 0x80000000) {
-	int f = VIDREG[vid_frameno];
-	if (f == f_flip) {
-	    f_flip = f + DELTA;
-	    vid_invert_char(cursor_x, cursor_y);
-	    inverted_cursor ^= 1;
-	}
+        int f = VIDREG[vid_frameno];
+        if (f == f_flip) {
+            f_flip = f + DELTA;
+            vid_invert_char(cursor_x, cursor_y);
+            inverted_cursor ^= 1;
+        }
     }
 
     if (inverted_cursor)
-	vid_invert_char(cursor_x, cursor_y);
+        vid_invert_char(cursor_x, cursor_y);
 
     return key;
 }
@@ -82,7 +130,7 @@ static void uart_putchar(int ch) {
 
 static void uart_puts(char *s) {
     while (*s)
-	*UARTX = *s++;
+        *UARTX = *s++;
 }
 
 static u8 spleentt[CHAR_H*(128-32)] = {
@@ -279,99 +327,48 @@ static u8 spleentt[CHAR_H*(128-32)] = {
     0x00, 0x00, 0x00, 0x0a, 0x05, 0x00, 0x00, 0x00,
 };
 
-
-/* Physical framebuffer address for pixel column x in scan-line row scan_row,
-   where scan_row is an absolute pixel row (not a character row). */
-static inline unsigned phys(unsigned scan_row, unsigned col) {
-    return (scroll_top + scan_row * VIDREG[vid_width] + col) % FB_SIZE;
-}
-
 static void scroll_up(void) {
-    const int SPEED = 2; // Must be power-of-2
-    // Smooth scrolling, a 40 year old dream
-    for (int i = 0; i < CHAR_H/SPEED; ++i) {
-	u8 *p = (u8*)FB + scroll_top;
+    u32 w = VIDREG[vid_width];
+    u32 h = VIDREG[vid_height];
 
-	/* Advance scroll_top by two rows. */
-	scroll_top = (scroll_top + SPEED * VIDREG[vid_width]) % FB_SIZE;
-	/* Write new shadow offset and wait for the next vsync so the change
-	   takes effect before we clear and draw into the new bottom row. */
-	VIDREG[vid_offset] = scroll_top;
+    // Smooth scrolling
+    for (int i = 0; i < 4; ++i) {
+        memcpy((void *)FB, (void *) (FB + 2 * w), 2 * (FB_SIZE - 2 * w));
+        memset((void *)(FB + FB_SIZE - 2 * w), FB[FB_SIZE - 1], 2 * 2 * w);
 
-	/* Clear the newly exposed bottom row. */
-	u8 *p_end = (u8*)FB + FB_SIZE;
-	u8 *p_start = (u8*)FB + scroll_top;
-
-	if (p + 2*VIDREG[vid_width] < p_end)
-	    memset(p, 0, SPEED*VIDREG[vid_width]);
-	else {
-	    memset(p, 0, p_end - p);
-	    memset(p_start, 0, 2*VIDREG[vid_width] - (p_end - p));
-	}
-
-	unsigned f = VIDREG[vid_frameno];
-	while (VIDREG[vid_frameno] == f)
-	    ;
+        unsigned f = VIDREG[vid_frameno];
+        while (VIDREG[vid_frameno] == f)
+            ;
     }
 }
 
-static void vid_plot(int x, int y, int y5u6v6) {
-    // YUV 4:2:0 5.6.6 with a simpler layout:
-    // Y values are in a simple 4:4:4 payout, U values are in even row, V in odd
-    // FB: p00 p01 p10 p11  p02 p03 p12 p13  p04 p05 p14 p15 ...
-    //                              ^ = (x / 2 * 4) + x % 2 +
-    //                                  (y / 2 * 2 * w) + y % 2 * 2
- 
-    // INV: we require and assume that offset is always aligned to the
-    // beginning of a 2x2 pixel cube.  This implies among other
-    // things, that we do not need to check for wrap-around.
-
-    int w = VIDREG[vid_width];
-    {
-    int offset = (x & ~1) + (y & ~1) * w + scroll_top;
-    if (FB_SIZE <= offset) offset -= FB_SIZE;
-    u8 *fb = (u8*) &FB[offset];
-
-    // Force color, preserve intensity
-    int u = (y5u6v6 >> 6) & 63;
-    int v = (y5u6v6 >> 0) & 63;
-
-    fb[0] = (fb[0] & 31) | (u >> 3 << 5);
-    fb[1] = (fb[1] & 31) | (u << 5);
-    fb[w] = (fb[w] & 31) | (v >> 3 << 5);
-    fb[w+1] = (fb[w+1] & 31) | (v << 5);
-    }
-
-    int offset = x + y * w + scroll_top;
-    if (FB_SIZE <= offset) offset -= FB_SIZE;
-    u8 *fb = (u8*) &FB[offset];
-    *fb = (*fb & 0xE0) | ((y5u6v6 >> 12) & 31);
-    *fb=255;
-}
-
+// Simple 16 bpp HiColor (RGB565) format
 static void vid_render_char(int x, int y, char c) {
+    int w = VIDREG[vid_width];
+
     for (int i = 0; i < CHAR_H; i++) {
-	u8 m = spleentt[(c - ' ') * CHAR_H + i];
+        u8 m = spleentt[(c - ' ') * CHAR_H + i];
 
+        unsigned scan_row = y * CHAR_H + i;
+        unsigned base_col = x * CHAR_W;
 
-	unsigned scan_row = y * CHAR_H + i;
-	unsigned base_col = x * CHAR_W;
-
-	for (int j = 0; j < CHAR_W; j++) {
-	  if (m & (1 << j))
-	    vid_plot(base_col + j, scan_row, cursor_fg);
-	  else
-	    vid_plot(base_col + j, scan_row, cursor_bg);
-	}
+        for (int j = 0; j < CHAR_W; j++) {
+            if (m & (1 << j))
+                FB[base_col + j + scan_row * w] = cursor_fg;
+            else
+                FB[base_col + j + scan_row * w] = cursor_bg;
+        }
     }
 }
 
 static void vid_invert_char(int x, int y) {
+    int w = VIDREG[vid_width];
+    unsigned char_base = y * CHAR_H * w + x * CHAR_W;
+
     for (int i = 0; i < CHAR_H; i++) {
-	unsigned scan_row = y * CHAR_H + i;
-	unsigned base_col = x * CHAR_W;
-	for (int j = 0; j < CHAR_W; j++)
-	    FB[phys(scan_row, base_col + j)] ^= 31;
+        unsigned row = char_base + i * w;
+        for (int offset = row; offset < row + CHAR_W; offset++)
+            FB[offset] ^= ~0;
     }
 }
 
@@ -389,34 +386,34 @@ static void console_putchar(int c) {
         cursor_x = 0;
         cursor_y++;
     } else if (c == 127) {
-	if (!(cursor_x == 0 && cursor_y == 0)) {
-	    if (cursor_x == 0) {
-		cursor_x = COLS - 1;
-		cursor_y--;
-	    } else
-		cursor_x--;
-	    vid_render_char(cursor_x, cursor_y, ' ');
+        if (!(cursor_x == 0 && cursor_y == 0)) {
+            if (cursor_x == 0) {
+                cursor_x = COLS - 1;
+                cursor_y--;
+            } else
+                cursor_x--;
+            vid_render_char(cursor_x, cursor_y, ' ');
         }
     } else if (c == '#') {
-	static char hex[16] = "0123456789abcdef";
-	putchar('\\');
-	putchar('x');
-	putchar(hex[(c >> 12) & 15]);
-	putchar(hex[(c >> 8) & 15]);
-	putchar(hex[(c >> 4) & 15]);
-	putchar(hex[(c >> 0) & 15]);
+        static char hex[16] = "0123456789abcdef";
+        putchar('\\');
+        putchar('x');
+        putchar(hex[(c >> 12) & 15]);
+        putchar(hex[(c >> 8) & 15]);
+        putchar(hex[(c >> 4) & 15]);
+        putchar(hex[(c >> 0) & 15]);
 
-	// EXPERIMENT:
-	putint(VIDREG[vid_frameno], &console_putchar);
-	putchar('\n');
+        // EXPERIMENT:
+        putint(VIDREG[vid_frameno], &console_putchar);
+        putchar('\n');
 
-	unsigned size = VIDREG[vid_width] * VIDREG[vid_height];
-	for (;;) {
-	    VIDREG[vid_offset] = (VIDREG[vid_offset] + VIDREG[vid_width]) % size;
-	    unsigned f = VIDREG[vid_frameno];
-	    while (VIDREG[vid_frameno] == f)
-		;
-	}
+        unsigned size = VIDREG[vid_width] * VIDREG[vid_height];
+        for (;;) {
+            VIDREG[vid_offset] = (VIDREG[vid_offset] + VIDREG[vid_width]) % size;
+            unsigned f = VIDREG[vid_frameno];
+            while (VIDREG[vid_frameno] == f)
+                ;
+        }
     }
 
     if (cursor_y == ROWS) {
@@ -433,26 +430,22 @@ static void console_puts(char *s) {
 
 static void putint(int x, void (*putc)(int)) {
     if (x < 0) {
-	(*putc)('-');
-	x = -x;
+        (*putc)('-');
+        x = -x;
     }
 
     if (10 <= x)
-	putint(x / 10, putc);
+        putint(x / 10, putc);
     (*putc)('0' + (x % 10));
 }
 
 void vid_setmode(int w, int h) {
     /* Point the display at our framebuffer (2 MiB past code base). */
 
-    // Both must be even
-    w = (w + 1) & ~1;
-    h = (h + 1) & ~1;
-
     VIDREG[vid_base] = (u32)FB;
     VIDREG[vid_width] = w;
     VIDREG[vid_height] = h;
-    FB_SIZE = VIDREG[vid_width] * VIDREG[vid_height];
+    FB_SIZE = VIDREG[vid_width] * VIDREG[vid_height]; // In *pixels*
     COLS = VIDREG[vid_width] / CHAR_W;
     ROWS = VIDREG[vid_height] / CHAR_H;
     cursor_x = cursor_y = 0;
@@ -467,6 +460,8 @@ void vid_setmode(int w, int h) {
     uart_puts(" ROWS = ");
     putint(ROWS, &uart_putchar);
     uart_puts("\n");
+
+    //memset((void *)FB, 128, FB_SIZE * 2);
 }
 
 #define printf no formatted printing yet
