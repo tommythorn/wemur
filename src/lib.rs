@@ -1359,6 +1359,19 @@ impl App {
                 .unwrap();
             btn.set_inner_text(label);
             btn.set_id(id);
+            // Prevent the button from stealing focus from the hidden input.
+            // tabindex="-1" removes it from the tab order; the mousedown
+            // preventDefault stops iOS from blurring the input before click fires.
+            btn.set_attribute("tabindex", "-1").unwrap();
+            let mousedown_cb = Closure::wrap(Box::new(|e: web_sys::MouseEvent| {
+                e.prevent_default();
+            }) as Box<dyn FnMut(_)>);
+            btn.add_event_listener_with_callback(
+                "mousedown",
+                mousedown_cb.as_ref().unchecked_ref(),
+            )
+            .unwrap();
+            mousedown_cb.forget();
             let s = btn.style();
             s.set_property("font-family", "monospace").unwrap();
             s.set_property("font-size", "15px").unwrap();
