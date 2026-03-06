@@ -13,6 +13,7 @@
 //   "KeyboardEvent", "MouseEvent", "console",
 //   "HtmlButtonElement", "HtmlAnchorElement",
 //   "HtmlElement",
+//   "TouchEvent", "TouchList", "Touch", "DomRect",
 //   "Blob", "BlobPropertyBag", "Url",
 //   "File", "FileList", "FileReader",
 // ]
@@ -1662,6 +1663,116 @@ fn setup_app(
     body.append_child(&perf_label)?;
 
     let app = Rc::new(RefCell::new(App::new(ctx, perf_label, initial_state)));
+
+    // ── Canvas touch handling ─────────────────────────────────────────────────
+    //
+    // touchstart records finger position; touchend decides what happened:
+    //
+    //   Swipe  — dominant axis, distance / PIXELS_PER_KEY arrow-key repeats.
+    //
+    //   Tap    — finger didn't move much; position within the canvas selects a
+    //            shortcut according to a 3×3 grid:
+    //
+    //       ┌──────────┬──────────┬──────────┐
+    //       │  Home    │  PgUp    │ (focus)  │
+    //       ├──────────┼──────────┼──────────┤
+    //       │  Ctrl-A  │ (focus)  │  Ctrl-E  │
+    //       ├──────────┼──────────┼──────────┤
+    //       │ (focus)  │  PgDn    │  End     │
+    //       └──────────┴──────────┴──────────┘
+    {
+        const PIXELS_PER_KEY: f64 = 20.0;
+        const TAP_THRESHOLD: f64 = 10.0;
+
+        let touch_start: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
+        let touch_start_end = touch_start.clone();
+
+        // touchstart — record position, keep focus, stop page scroll
+        let hi_ts = hidden_input.clone();
+        let ts_cb = Closure::wrap(Box::new(move |e: web_sys::TouchEvent| {
+            e.prevent_default();
+            let _ = hi_ts.focus();
+            if let Some(t) = e.touches().get(0) {
+                *touch_start.borrow_mut() = Some((t.client_x() as f64, t.client_y() as f64));
+            }
+        }) as Box<dyn FnMut(_)>);
+        canvas.add_event_listener_with_callback("touchstart", ts_cb.as_ref().unchecked_ref())?;
+        ts_cb.forget();
+
+        // touchend — swipe or tap
+        let app_touch = app.clone();
+        // Cast once to Element so get_bounding_client_rect is available.
+        let canvas_el = canvas.clone().unchecked_into::<web_sys::Element>();
+        let te_cb = Closure::wrap(Box::new(move |e: web_sys::TouchEvent| {
+            e.prevent_default();
+            let start = match *touch_start_end.borrow() {
+                Some(s) => s,
+                None => return,
+            };
+            *touch_start_end.borrow_mut() = None;
+
+            let touch = match e.changed_touches().get(0) {
+                Some(t) => t,
+                None => return,
+            };
+            let ex = touch.client_x() as f64;
+            let ey = touch.client_y() as f64;
+            let dx = ex - start.0;
+            let dy = ey - start.1;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            if dist < TAP_THRESHOLD {
+                // ── Tap: map canvas-relative position to shortcut ────────────
+                let rect = canvas_el.get_bounding_client_rect();
+                let rx = (ex - rect.left()) / rect.width();
+                let ry = (ey - rect.top()) / rect.height();
+
+                let col = if rx < 0.33 {
+                    0usize
+                } else if rx < 0.67 {
+                    1
+                } else {
+                    2
+                };
+                let row = if ry < 0.33 {
+                    0usize
+                } else if ry < 0.67 {
+                    1
+                } else {
+                    2
+                };
+
+                let seq: Option<&str> = match (row, col) {
+                    (0, 0) => Some("\x1b[H"),  // Home
+                    (0, 1) => Some("\x1b[5~"), // PgUp
+                    (1, 0) => Some("\x01"),    // Ctrl-A
+                    (1, 2) => Some("\x05"),    // Ctrl-E
+                    (2, 1) => Some("\x1b[6~"), // PgDn
+                    (2, 2) => Some("\x1b[F"),  // End
+                    _ => None,                 // focus-only zones
+                };
+                if let Some(s) = seq {
+                    app_touch.borrow_mut().push_bytes(s);
+                }
+            } else {
+                // ── Swipe: dominant axis → arrow key repeats ─────────────────
+                let (seq, count) = if dx.abs() >= dy.abs() {
+                    let n = (dx.abs() / PIXELS_PER_KEY).round() as usize;
+                    (if dx > 0.0 { "\x1b[C" } else { "\x1b[D" }, n)
+                } else {
+                    let n = (dy.abs() / PIXELS_PER_KEY).round() as usize;
+                    (if dy > 0.0 { "\x1b[B" } else { "\x1b[A" }, n)
+                };
+                let count = count.max(1).min(100);
+                let mut a = app_touch.borrow_mut();
+                for _ in 0..count {
+                    a.push_bytes(seq);
+                }
+            }
+        }) as Box<dyn FnMut(_)>);
+        canvas.add_event_listener_with_callback("touchend", te_cb.as_ref().unchecked_ref())?;
+        te_cb.forget();
+    }
 
     // iOS toolbar — injected here; hidden on non-touch via CSS media query
     App::setup_ios_toolbar(&app, document);
