@@ -182,6 +182,11 @@ struct RiscVCpu {
     regs: [u32; 32],
     pc: u32,
     ram: Vec<u8>,
+    /// Set whenever a store instruction executes.  Cleared by App::update after
+    /// each frame so the renderer can skip re-drawing an unchanged framebuffer.
+    dirty: bool,
+    /// Set by WFI; cleared as soon as a UART byte arrives or a new frame fires.
+    wfi_waiting: bool,
 }
 
 impl RiscVCpu {
@@ -197,6 +202,8 @@ impl RiscVCpu {
             regs: [0u32; 32],
             pc: RAM_BASE,
             ram: vec![0u8; RAM_SIZE],
+            dirty: true, // force first render
+            wfi_waiting: false,
         }
     }
 
@@ -255,6 +262,7 @@ impl RiscVCpu {
         }
         if let Some(o) = Self::ram_off(addr) {
             self.ram[o] = v;
+            self.dirty = true;
         }
     }
 
@@ -271,6 +279,7 @@ impl RiscVCpu {
             && o + 3 <= RAM_SIZE
         {
             self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
+            self.dirty = true;
         }
     }
 
@@ -381,6 +390,7 @@ impl RiscVCpu {
                     2 => self.ww(addr, r!(rs2), uart, video),
                     _ => {}
                 }
+                self.dirty = true; // any store, including MMIO
             }
             0x13 => {
                 let sh = imm_i & 0x1F;
@@ -459,7 +469,12 @@ impl RiscVCpu {
                 };
                 wr!(rd, v);
             }
-            _ => {}
+            _ => {
+                // WFI: opcode 0x73, funct12 = 0x105 (bits 31:20)
+                if opcode == 0x73 && (inst >> 20) == 0x105 {
+                    self.wfi_waiting = true;
+                }
+            }
         }
         self.regs[0] = 0;
     }
@@ -1228,39 +1243,70 @@ impl App {
         const MIN_CYCLES: u64 = 1_000;
 
         // ── Run the cycle budget ──────────────────────────────────────────────
-        // One tight loop, no clock reads inside.  This is the entire hot path.
-        for _ in 0..self.cycles_per_frame {
-            self.cpu.step(&mut self.uart, &mut self.video);
+        // If the CPU is halted in WFI, skip the heavy loop entirely and just
+        // check for a wakeup condition (UART byte available).  The CPU wakes as
+        // soon as a byte arrives or unconditionally on every rendered frame so
+        // interactive latency stays low.
+        if self.cpu.wfi_waiting {
+            if self.uart.rx_queue.is_empty() {
+                // Still nothing to do — skip emulation entirely this frame.
+                // Fall through to render (which will be a no-op if not dirty)
+                // and to the periodic housekeeping below.
+            } else {
+                // A UART byte arrived — wake the CPU.
+                self.cpu.wfi_waiting = false;
+            }
+        }
+
+        if !self.cpu.wfi_waiting {
+            // One tight loop, no clock reads inside.  This is the entire hot path.
+            for _ in 0..self.cycles_per_frame {
+                self.cpu.step(&mut self.uart, &mut self.video);
+                if self.cpu.wfi_waiting && self.uart.rx_queue.is_empty() {
+                    // CPU just executed WFI and there is nothing pending —
+                    // bail out early rather than spinning through the rest of
+                    // the budget as pure no-ops.
+                    break;
+                }
+            }
         }
 
         // ── Render ───────────────────────────────────────────────────────────
+        // latch_and_tick must always run (it advances the FRAME counter that
+        // the RISC-V program reads, and clears dirty for next frame).
         self.video.latch_and_tick();
+        // Wake WFI at frame boundary unconditionally so the program can poll
+        // the FRAME register even when UART is silent.
+        self.cpu.wfi_waiting = false;
 
-        let w = self.video.width as usize;
-        let h = self.video.height as usize;
-        let total = w * h;
-        if let Some(canvas) = self.ctx.canvas()
-            && (canvas.width() != w as u32 || canvas.height() != h as u32)
-        {
-            canvas.set_width(w as u32);
-            canvas.set_height(h as u32);
-            self.framebuffer_rgba.resize(total * 4, 0);
-        }
-        self.render_fb()?;
+        if self.cpu.dirty {
+            self.cpu.dirty = false;
 
-        // ── Adapt budget ─────────────────────────────────────────────────────
-        // Measure how long *this* frame took (emulation + render).
-        // Scale the budget so next frame hits TARGET_MS exactly.
-        // frame_start == 0.0 on the very first frame — skip adaptation then.
-        if self.frame_start > 0.0 {
-            let elapsed = perf.now() - self.frame_start;
-            if elapsed > 0.0 {
-                let ratio = (TARGET_MS / elapsed).clamp(MIN_RATIO, MAX_RATIO);
-                self.cycles_per_frame =
-                    ((self.cycles_per_frame as f64 * ratio) as u64).max(MIN_CYCLES);
+            let w = self.video.width as usize;
+            let h = self.video.height as usize;
+            let total = w * h;
+            if let Some(canvas) = self.ctx.canvas()
+                && (canvas.width() != w as u32 || canvas.height() != h as u32)
+            {
+                canvas.set_width(w as u32);
+                canvas.set_height(h as u32);
+                self.framebuffer_rgba.resize(total * 4, 0);
             }
+            self.render_fb()?;
+
+            // ── Adapt budget ─────────────────────────────────────────────────
+            // Only update the cycle budget on frames where we actually did work,
+            // so idle frames don't shrink the budget toward MIN_CYCLES.
+            if self.frame_start > 0.0 {
+                let elapsed = perf.now() - self.frame_start;
+                if elapsed > 0.0 {
+                    let ratio = (TARGET_MS / elapsed).clamp(MIN_RATIO, MAX_RATIO);
+                    self.cycles_per_frame =
+                        ((self.cycles_per_frame as f64 * ratio) as u64).max(MIN_CYCLES);
+                }
+            }
+            self.frame_start = perf.now();
         }
-        self.frame_start = perf.now();
 
         // ── Periodic logging ─────────────────────────────────────────────────
         if now - self.last_log >= LOG_INTVL {
@@ -1361,7 +1407,7 @@ impl App {
             btn.set_inner_text(label);
             btn.set_id(id);
             // Prevent the button from stealing focus from the hidden input.
-            // tabindex="-1" removes it from the tab order; the mousedown
+            // tabindex="-1" removes it from the tab order; mousedown
             // preventDefault stops iOS from blurring the input before click fires.
             btn.set_attribute("tabindex", "-1").unwrap();
             let mousedown_cb = Closure::wrap(Box::new(|e: web_sys::MouseEvent| {
@@ -1668,10 +1714,11 @@ fn setup_app(
     //
     // touchstart records finger position; touchend decides what happened:
     //
-    //   Swipe  — dominant axis, distance / PIXELS_PER_KEY arrow-key repeats.
+    //   Swipe  — dominant axis.  Count = floor((dist - TAP_THRESHOLD) / PIXELS_PER_KEY),
+    //            so the first key fires only after a full key-step of travel beyond
+    //            the tap dead zone, preventing the "always at least 2" issue.
     //
-    //   Tap    — finger didn't move much; position within the canvas selects a
-    //            shortcut according to a 3×3 grid:
+    //   Tap    — travel < TAP_THRESHOLD; position maps to a 3×3 shortcut grid:
     //
     //       ┌──────────┬──────────┬──────────┐
     //       │  Home    │  PgUp    │ (focus)  │
@@ -1681,13 +1728,15 @@ fn setup_app(
     //       │ (focus)  │  PgDn    │  End     │
     //       └──────────┴──────────┴──────────┘
     {
+        // Distance between consecutive arrow-key repeats.
         const PIXELS_PER_KEY: f64 = 20.0;
+        // Maximum travel that still counts as a tap.
         const TAP_THRESHOLD: f64 = 10.0;
 
         let touch_start: Rc<RefCell<Option<(f64, f64)>>> = Rc::new(RefCell::new(None));
         let touch_start_end = touch_start.clone();
 
-        // touchstart — record position, keep focus, stop page scroll
+        // touchstart — record position, keep focus, stop page scroll/zoom
         let hi_ts = hidden_input.clone();
         let ts_cb = Closure::wrap(Box::new(move |e: web_sys::TouchEvent| {
             e.prevent_default();
@@ -1699,9 +1748,9 @@ fn setup_app(
         canvas.add_event_listener_with_callback("touchstart", ts_cb.as_ref().unchecked_ref())?;
         ts_cb.forget();
 
-        // touchend — swipe or tap
+        // touchend — classify as swipe or tap and act accordingly
         let app_touch = app.clone();
-        // Cast once to Element so get_bounding_client_rect is available.
+        // get_bounding_client_rect lives on Element, not HtmlCanvasElement.
         let canvas_el = canvas.clone().unchecked_into::<web_sys::Element>();
         let te_cb = Closure::wrap(Box::new(move |e: web_sys::TouchEvent| {
             e.prevent_default();
@@ -1756,14 +1805,18 @@ fn setup_app(
                 }
             } else {
                 // ── Swipe: dominant axis → arrow key repeats ─────────────────
+                // Subtract TAP_THRESHOLD before dividing so the first key only
+                // fires after a full PIXELS_PER_KEY of travel *beyond* the dead
+                // zone.  This prevents the "always at least 2 presses" problem
+                // that round() caused for short flicks.
                 let (seq, count) = if dx.abs() >= dy.abs() {
-                    let n = (dx.abs() / PIXELS_PER_KEY).round() as usize;
+                    let n = ((dx.abs() - TAP_THRESHOLD) / PIXELS_PER_KEY).floor() as usize;
                     (if dx > 0.0 { "\x1b[C" } else { "\x1b[D" }, n)
                 } else {
-                    let n = (dy.abs() / PIXELS_PER_KEY).round() as usize;
+                    let n = ((dy.abs() - TAP_THRESHOLD) / PIXELS_PER_KEY).floor() as usize;
                     (if dy > 0.0 { "\x1b[B" } else { "\x1b[A" }, n)
                 };
-                let count = count.max(1).min(100);
+                let count = count.clamp(1, 100);
                 let mut a = app_touch.borrow_mut();
                 for _ in 0..count {
                     a.push_bytes(seq);
